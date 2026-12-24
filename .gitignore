@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.DS_Store
+cb-task-*/
+.env*
+task.json
+feedback.txt
