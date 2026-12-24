@@ -19,6 +19,7 @@ class Workflow(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(self.home / '.codex')))
         self.project = self.home / '项目 A'
         self.project.mkdir()
         self.source = self.project / 'app.py'
@@ -67,16 +68,17 @@ class Workflow(unittest.TestCase):
         self.source.write_bytes(b'changed')
         with patch.object(d, 'invoke', side_effect=AssertionError):
             with self.assertRaisesRegex(ValueError, 'Source has changed'):
-                d.execute(d.argparse.Namespace(action='run', rundir=plan['runDir']))
+                d.execute(d.argparse.Namespace(action='run', rundir=plan['runDir'], once=True))
 
     def test_review(self):
         plan = self.prepare()
+        self.command('plan', '--project', self.project, '--batch', plan['batch'], '--id', plan['id'])
         run = Path(plan['runDir'])
         for i in range(3):
             state = json.loads((run / 'state.json').read_bytes())
             answer = dict(summary='done', files=[dict(path='app.py', content=f'v{i}\n')])
             raw = d.encode(dict(session_id='offline', result=json.dumps(answer)))
-            args = d.argparse.Namespace(action='run', rundir=run, approvedhash=plan['sha256'], timeout=10)
+            args = d.argparse.Namespace(action='run', rundir=run, approvedhash=plan['sha256'], timeout=10, once=True)
             with patch.object(d, 'invoke', return_value=raw):
                 d.execute(args)
                 with self.assertRaises(ValueError):

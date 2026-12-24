@@ -1,4 +1,4 @@
-# Codex Project Bridge
+# Codex Project Bridge 3.0
 
 简体中文 · [English](README.en.md)
 
@@ -15,13 +15,19 @@ flowchart TD
     A["已有项目和本次目标"] --> B["本地扫描规则、角色、技能和交接记录"]
     B --> C["Codex 阅读原文，核对 Git 与进度"]
     C -->|仅查询| D["报告进展和待核实项"]
-    C -->|继续开发| E{"任务适合委派且已获外发与费用授权？"}
-    E -->|否| F["Codex 直接处理"]
-    E -->|是| G["离线预览任务与选定文件"]
-    G -->|核准后执行 Run| H["CodeBuddy CLI 调用外部服务"]
-    H --> I["Codex 审查候选差异，检查原文件后合入"]
-    F --> J["验证实际变更并报告结果"]
-    I --> J
+    C -->|继续开发| E["status 核对设置，plan 记录各任务分工"]
+    E --> F{"适合委派且外发和额度均已授权？"}
+    F -->|否| G["Codex 处理并记录原因"]
+    F -->|是| H["prepare 离线预览，核对全文和范围"]
+    H --> I["run 调用 CodeBuddy CLI，使用候选或工作树模式"]
+    I -->|失败或结果未知| K["停止该任务并记录 fallback"]
+    K --> G
+    I -->|返回候选| L["Codex 审核差异并执行 check"]
+    L -->|获准返工| M["revise 生成新预览，核对后续改"]
+    M --> I
+    L -->|审核结束| N["按块合入并验证，finish 记录结果"]
+    G --> J["summary 汇总批次，单列未完成和部分采纳"]
+    N --> J
 ```
 
 | 资料来源 | 接管时查找的内容 |
@@ -57,21 +63,47 @@ python3 --version
 python3 -I install.py
 ```
 
-安装脚本将两个技能放入 `~/.agents/skills/`，将[智能模式指引](default-instructions.md)加入当前用户的 `~/.codex/AGENTS.md`。设置 `CODEX_HOME` 可更改指引所在目录。若存在优先级更高的 `AGENTS.override.md`，请核对指引是否生效。新开 Codex 对话即可使用，也能显式调用 `$project-bootstrap`。
+安装器把技能放入 `~/.agents/skills/`，将[默认指引](default-instructions.md)加入 `CODEX_HOME/AGENTS.md`。`CODEX_HOME` 默认为 `~/.codex`。首次安装时，安装器将[配置模板](codebuddy-delegate/references/config.default.json)复制到 `CODEX_HOME/project-bridge/config.json`，已有配置原样保留。若存在优先级更高的 `AGENTS.override.md`，请核对指引是否生效。新开 Codex 对话即可使用，也能显式调用 `$project-bootstrap`。
 
 仅在委派编码时需要 Node.js 和已登录的 CodeBuddy CLI。用 `codebuddy --version` 核对安装。Windows 入口使用 `%USERPROFILE%\AppData\Roaming\npm\codebuddy.cmd`。macOS 入口在 Codex 环境的 `PATH`、`/opt/homebrew/bin`、`/usr/local/bin` 等目录查找 `codebuddy`，无需 PowerShell。
 
 ## 使用与数据传输
 
-| 对 Codex 说 | 行为 |
+| 对 Codex 说 | 分工 |
 | --- | --- |
-| 继续推进这个功能 | 默认使用智能模式。适合委派且边界清晰的较大实现优先交给 CodeBuddy，小改和分析由 Codex 处理 |
-| 这次节省 Codex 额度 | 更多符合条件的实现可交给 CodeBuddy，仍需审核与验证，实际节省量不保证 |
-| 这次 Codex 独立 | 保留接管步骤，跳过 CodeBuddy 调用 |
+| 继续推进这个功能 | 初装默认 `economy`（节省额度）。可独立验收的实现、修复、重构、测试和文档优先委派，同类小改合并处理 |
+| 这次用智能模式 | `smart` 优先委派成组实现，零散小改和文档通常由 Codex 处理 |
+| 这次 Codex 独立 | `solo` 保留只读接管，跳过 CodeBuddy 调用。全局 `solo` 不能由项目配置解除 |
 
-本地扫描脚本不联网。**只有调度器的 `Run` 步骤会调用 CodeBuddy CLI**，通过标准输入传入任务和选定的 UTF-8 文件内容，可能包括未提交的改动。外发前须审阅请求全文，确认项目允许外发且额度使用已获授权。登录状态和模式选择都不能代替授权。
+### 先确认设置和授权
 
-CLI 可能根据自身用户设置、记忆和会话附加上下文。独立工作目录不提供系统级隔离。敏感项目应选「Codex 独立」，并单独核对 Codex 本身的数据处理设置。调度器只生成候选文件和差异，不写回项目。临时目录可能包含源码、路径和回包，应放在项目外的私有位置，按任务清理。请勿提交凭据、日志或运行目录。详见[两端命令与任务模板](codebuddy-delegate/references/dispatch.md)。
+在目标项目根目录查看本机生效设置与 `projectKey`。以下命令只读，不调用模型。
+
+```powershell
+python -I -B -X utf8 "$HOME/.agents/skills/codebuddy-delegate/scripts/delegate.py" status --project "$PWD"
+```
+
+```sh
+python3 -I -B -X utf8 "$HOME/.agents/skills/codebuddy-delegate/scripts/delegate.py" status --project "$(pwd -P)"
+```
+
+初装默认每次超时 900 秒、最多续改 2 次、每批最多预留 6 次调用，含续改和已预留的失败尝试。**项目权限默认关闭**。按用户实际授权在本机配置的 `projects` 下用 `projectKey` 设置 `share`（外发）、`quota`（使用额度）、`worktree`（自主工具）和 `tests`（自检）。`read`、`write` 和 `deny` 使用项目相对路径模式，写权限包含读取，拒绝优先。已明确批准当次范围时可用 `--once`，不会保存授权，仍受 `solo`、拒绝规则、已有路径限制和项目要求约束。详见[两端命令和配置样例](codebuddy-delegate/references/dispatch.md)。
+
+### 选择执行方式
+
+只有调度器的 `run` 会启动 CodeBuddy CLI。每轮先审阅任务、路径、所选 UTF-8 文件全文（含未提交内容）和反馈，确认允许外发并使用额度。模式、登录和预览摘要都不能代替授权。两种方式都由 Codex 审核并合入，调度器不写回原项目。
+
+- **默认 `candidate`** 适合日常改代码。真实 CLI 已验证能返回候选文件。此模式禁用工具，只用私有临时目录保存请求和差异，无需额外的 Git 工作树。
+- **可选 `worktree`** 将所选快照放入项目外的临时 Git 工作树，不带原仓库历史。Bridge MCP 仅提供选定文件的读取、检索和指定文件的写入。适合让 CodeBuddy 自主查阅和反复修改。CLI 和模型都需支持 MCP。只返回模拟调用文字会被拒绝，当前仅通过离线联调。`--checks` 额外提供 `verify`，最后写入后须通过有效检查。Python 编译、JSON 解析和固定文本断言只能验证各自覆盖的内容。
+- **可选 Docker 测试** 需 `worktree`、`--checks`、任务中的 `suite` 和针对镜像、测试范围的一次性授权 `--once`。使用已核实的本地 Linux 镜像完整 ID，禁拉取、禁网络、只读挂载所选文件，只运行固定 Python 或 Node 测试命令，限时 60 秒。容器会执行未合入代码，真实 Docker 环境尚未验证。
+
+### 查看结果与留存
+
+一次需求使用一个 `batch`，每个独立任务一个 `id`。`plan` 记录分工。拒绝、超时或结果未知时停止该任务，不自动重发。用 `fallback` 记录接手原因，其余独立任务可继续。合入前运行 `check`。`finish` 仅在实际改动与候选一致时记 `accepted`，放弃用 `rejected`。部分采纳在交付时单列。
+
+`summary` 区分 CLI 启动、可审核候选、完整采纳和失败。自检、固定断言、容器套件与 Codex 报告的测试数口径不同，不能相加或推算费用和节省比例。`CODEX_HOME/project-bridge/activity/` 保存活动摘要、原因、计数和批次预留记录，只覆盖经调度器记录的动作。
+
+临时目录可能保留源码、路径、回包和差异，请放在项目外的私有位置并按任务清理。独立目录不提供系统级隔离。CLI 可附加自身设置、记忆和会话上下文。敏感项目应选「Codex 独立」，并单独核对 Codex 的数据处理设置。
 
 ## 接管与可选同步
 
@@ -98,9 +130,9 @@ python3 -I -B -X utf8 "$HOME/.agents/skills/project-bootstrap/scripts/discover.p
 
 若旧版仓库仍使用旧地址，在其目录内执行 `git remote set-url origin https://github.com/heefuture/codex-project-bridge.git`。核对分支和工作区后用 `git pull --ff-only` 更新。Windows 执行 `python -I install.py --upgrade`，macOS 执行 `python3 -I install.py --upgrade`。
 
-安装器会比对受管文件，可识别此前的 Windows 版和 `64d099f` 版。遇到未知版本、手写冲突或链接时停止，保留原文件供核对。相同版本重复安装不会重复追加指引。
+升级识别早期 Windows 版、`64d099f` 和 `fed41f7` 受管文件指纹，支持已知旧版智能模式及节省额度指引。手写冲突、混合版本、未知文件指纹或受管路径包含链接时会停止。重复安装同版不会重复追加指引，已有用户配置会保留。
 
-升级有改动时，安装器会输出 `CODEX_HOME` 下的 `workflow-backups` 备份路径。回退前确认安装后没有本地修改，按备份中的 `added.json` 移除本次新增文件，将备份的 `skills` 内容恢复至 `~/.agents/skills/`，将备份的 `AGENTS.md` 恢复至 `CODEX_HOME`（默认 `~/.codex`）。
+升级有改动时，安装器输出 `CODEX_HOME/workflow-backups/` 下的备份路径。回退前核对安装后是否有本地修改，尤其是新增的配置和授权。按 `added.json` 仅移除本次新增且未再修改的文件。`skills/` 下的条目对应 `~/.agents/skills/`，`AGENTS.md` 和 `project-bridge/config.json` 相对 `CODEX_HOME`。按同一映射恢复备份中存在的原文件。保留后续手写内容，冲突时先手动比对。
 
 ## 离线测试
 

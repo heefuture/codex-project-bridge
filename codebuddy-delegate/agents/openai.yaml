@@ -1,4 +1,4 @@
 interface:
   display_name: "CodeBuddy 协作"
-  short_description: "由 Codex 规划和验收，按需委派 CodeBuddy 编写候选代码"
-  default_prompt: "使用 $codebuddy-delegate 按智能模式完成这项开发任务。"
+  short_description: "按项目授权优先委派实现，核对实际调用、采纳与回退"
+  default_prompt: "使用 $codebuddy-delegate 读取生效模式，拆分和派发任务，审查验收后汇报实际分工。"

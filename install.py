@@ -9,9 +9,12 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
+LEGACY_DELEGATE = ('SKILL.md', 'agents/openai.yaml', 'references/dispatch.md',
+                   'scripts/Invoke-CodeBuddy.ps1', 'scripts/delegate.py')
+DEFAULT_CONFIG = 'references/config.default.json'
 SKILLS = {
-    'codebuddy-delegate': ('SKILL.md', 'agents/openai.yaml', 'references/dispatch.md',
-                           'scripts/Invoke-CodeBuddy.ps1', 'scripts/delegate.py'),
+    'codebuddy-delegate': (*LEGACY_DELEGATE, 'scripts/workspace.py', 'scripts/ledger.py',
+                           'scripts/policy.py', 'scripts/engine.py', 'scripts/routing.py', DEFAULT_CONFIG),
     'project-bootstrap': ('SKILL.md', 'agents/openai.yaml', 'references/resolution.md',
                           'scripts/sync.py', 'scripts/discover.py'),
 }
@@ -20,9 +23,16 @@ PREVIOUS = {
     'codebuddy-delegate': {
         '28897be7f481925b829b86c0759839830f2b492ac3f0867a5d1f107cf18623bc',  # Windows
         'c84c253a838ea889303e0dffd2835f7af5f1d353b88527afac8a66db616c52f1',  # 64d099f
+        'bfc8befafba681c7f6d6460cb920b5350b7938119ed6bbffa4927ea8f7203df9',
+    },
+    'project-bootstrap': {
+        '20c1756059b395b983fab14c4cb3e40f6f547fd46cac3dbf1082251ea1386ff1',
     },
 }
 OLD_GUIDE = '4f4082e8fef0b44220652f1fa19b52b0dda9980c4634433b4bf6cab5e24acad4'
+PREVIOUS_GUIDE = '96848f4cc1afe28b3647c6156062fecd555f329f8144d50bb504092eb9978da8'
+SAVER_GUIDE = '0955a3efe53f4e1e77e1cb7985e151fad56adf956309f3e56c607872babe00d0'
+CONFIG = 'project-bridge/config.json'
 
 
 def fingerprint(files):
@@ -71,15 +81,19 @@ def instructions(original, upgrade):
     starts = [i for i, line in enumerate(lines) if line.rstrip('\r\n') == heading]
     if len(starts) == 1:
         start = starts[0]
-        current = ''.join(lines[start:start + len(rule.splitlines())]).rstrip('\r\n')
-        if current.replace('\r\n', '\n') == rule:
-            return original
-        old = ''.join(lines[start:start + 3]).rstrip('\r\n')
-        if hashlib.sha256(old.replace('\r\n', '\n').encode()).hexdigest() == OLD_GUIDE:
+        # Match the longest known block first in case one guide prefixes another.
+        previous = {3: {OLD_GUIDE}, 5: {PREVIOUS_GUIDE, SAVER_GUIDE}}
+        for count in sorted({*previous, len(rule.splitlines())}, reverse=True):
+            block = ''.join(lines[start:start + count]).rstrip('\r\n')
+            normalized = block.replace('\r\n', '\n')
+            if normalized == rule:
+                return original
+            if hashlib.sha256(normalized.encode()).hexdigest() not in previous.get(count, ()):
+                continue
             if not upgrade:
                 raise SystemExit('Older instructions detected. Run with --upgrade.')
             offset = len(''.join(lines[:start]))
-            updated = text[:offset] + replacement + text[offset + len(old):]
+            updated = text[:offset] + replacement + text[offset + len(block):]
             return updated.encode('utf-8-sig' if original.startswith(b'\xef\xbb\xbf') else 'utf-8')
     raise SystemExit('Custom or duplicate instructions. Merge default-instructions.md manually.')
 
@@ -91,10 +105,11 @@ def plan(skills, codex, upgrade):
         package = {f: source(Path(name) / f) for f in files}
         local = {}
         if exists(target, directory=True):
-            for f in files:
-                if not exists(target / f):
-                    raise SystemExit(f'Incomplete existing skill: {target / f}')
-                local[f] = (target / f).read_bytes()
+            legacy = LEGACY_DELEGATE if name == 'codebuddy-delegate' else files
+            present = {f for f in files if exists(target / f)}
+            if present != set(files) and present != set(legacy):
+                raise SystemExit(f'Incomplete or mixed existing skill: {target}')
+            local = {f: (target / f).read_bytes() for f in present}
             version = fingerprint(local)
             if version == fingerprint(package):
                 continue
@@ -111,7 +126,17 @@ def plan(skills, codex, upgrade):
     updated = instructions(previous or b'', upgrade)
     if previous != updated:
         changes[guide] = (previous, updated)
+
+    config = codex / CONFIG
+    if not exists(config):
+        changes[config] = (None, source(Path('codebuddy-delegate') / DEFAULT_CONFIG))
     return changes
+
+
+def backup_name(path, skills, codex):
+    if path in (codex / 'AGENTS.md', codex / CONFIG):
+        return path.relative_to(codex).as_posix()
+    return 'skills/' + path.relative_to(skills).as_posix()
 
 
 def backup(changes, skills, codex):
@@ -120,14 +145,19 @@ def backup(changes, skills, codex):
         base.mkdir(mode=0o700, parents=True)
     folder = Path(tempfile.mkdtemp(dir=base))
     added = []
+    config = codex / CONFIG
     for path, (previous, _) in changes.items():
-        name = 'AGENTS.md' if path == codex / 'AGENTS.md' else 'skills/' + path.relative_to(skills).as_posix()
+        name = backup_name(path, skills, codex)
         if previous is None:
             added.append(name)
         else:
             dest = folder / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(previous)
+    if config not in changes and exists(config):
+        dest = folder / backup_name(config, skills, codex)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(config.read_bytes())
     (folder / 'added.json').write_text(json.dumps(added, indent=2), encoding='utf-8')
     print(f'Backup: {folder}', flush=True)
     return folder
@@ -190,6 +220,7 @@ def install(home, codex, *, upgrade=False):
     for name in SKILLS:
         print(skills / name)
     print(codex / 'AGENTS.md')
+    print(codex / CONFIG)
     return saved
 
 

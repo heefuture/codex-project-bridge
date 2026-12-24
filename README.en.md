@@ -1,4 +1,4 @@
-# Codex Project Bridge
+# Codex Project Bridge 3.0
 
 [简体中文](README.md) · English
 
@@ -15,13 +15,19 @@ flowchart TD
     A["Existing project and current goal"] --> B["Scan local rules, roles, skills and handoff notes"]
     B --> C["Codex reads sources and checks Git and progress"]
     C -->|Status only| D["Report progress and open questions"]
-    C -->|Continue work| E{"Is delegation suitable and are sharing and costs approved?"}
-    E -->|No| F["Codex handles the task"]
-    E -->|Yes| G["Preview the task and selected files offline"]
-    G -->|Run after approval| H["CodeBuddy CLI contacts the external service"]
-    H --> I["Codex reviews the diff, checks source files and integrates changes"]
-    F --> J["Verify the integrated changes and report results"]
-    I --> J
+    C -->|Continue work| E["Check status and record a plan for each task"]
+    E --> F{"Eligible with sharing and quota approved?"}
+    F -->|No| G["Codex handles the task and records why"]
+    F -->|Yes| H["Prepare offline and review the full request"]
+    H --> I["Run CodeBuddy CLI in candidate or worktree mode"]
+    I -->|Failure or unknown result| K["Stop this task and record fallback"]
+    K --> G
+    I -->|Candidate| L["Codex reviews the diff and runs check"]
+    L -->|Approved revision| M["Revise and review a fresh preview"]
+    M --> I
+    L -->|Review complete| N["Integrate selected changes, verify and record finish"]
+    G --> J["Summarize the batch and flag partial or unfinished work"]
+    N --> J
 ```
 
 | Source | Project material checked |
@@ -57,21 +63,47 @@ python3 --version
 python3 -I install.py
 ```
 
-The installer copies both skills to `~/.agents/skills/` and adds the [default instructions](default-instructions.md) to the current user's `~/.codex/AGENTS.md`. Set `CODEX_HOME` to change the instructions directory. If a higher-priority `AGENTS.override.md` exists, check which instructions apply. Start a new Codex session. You can also invoke `$project-bootstrap` explicitly.
+The installer copies both skills to `~/.agents/skills/` and adds the [default instructions](default-instructions.md) to `CODEX_HOME/AGENTS.md`. `CODEX_HOME` defaults to `~/.codex`. The installer copies the [configuration template](codebuddy-delegate/references/config.default.json) to `CODEX_HOME/project-bridge/config.json` only when that file is missing. If a higher-priority `AGENTS.override.md` exists, check which instructions apply. Start a new Codex session. You can also invoke `$project-bootstrap` explicitly.
 
 Delegation also requires Node.js and a signed-in CodeBuddy CLI. Check the installation with `codebuddy --version`. Windows uses `%USERPROFILE%\AppData\Roaming\npm\codebuddy.cmd`. On macOS, the launcher looks for `codebuddy` in the Codex environment's `PATH` and standard locations including `/opt/homebrew/bin` and `/usr/local/bin`. The macOS launcher does not require PowerShell.
 
 ## Usage and data sharing
 
-| Ask Codex | Expected behavior |
+| Ask Codex | Division of work |
 | --- | --- |
-| Continue working on this feature | The default mode favors delegation for larger, well-defined tasks when permitted. Codex handles small changes and analysis. |
-| Conserve Codex quota | More eligible work can go to CodeBuddy. Review and verification still apply. Savings are not guaranteed. |
-| Use Codex only | Gather project context and skip CodeBuddy calls. |
+| Continue working on this feature | New installations default to `economy`. Delegate eligible implementation, fixes, refactoring, tests and docs. Group related small edits. |
+| Use smart mode for this task | `smart` favors grouped implementation. Codex usually handles isolated edits and docs. |
+| Use Codex only | `solo` keeps read-only discovery and skips CodeBuddy. Project settings cannot override global `solo`. |
 
-The local scanner makes no network requests. **Only the dispatcher's `Run` step invokes the CodeBuddy CLI.** It passes the task and selected UTF-8 file contents through standard input, potentially including uncommitted changes. Review the entire request and confirm permission for both data sharing and quota use before sending it. Signing in or choosing a mode does not grant permission.
+### Check settings and permissions
 
-The CLI may include additional context from its own settings, memory and session history. A separate working directory provides no OS-level isolation. For sensitive projects, use Codex only and check Codex's own data settings separately. The dispatcher produces candidate files and diffs without writing back to the project. Temporary files may contain source code, paths and responses. Keep them in a private directory outside the project and clean up each task's files afterward. Keep credentials, logs and run directories out of version control. See the [platform commands and task template](codebuddy-delegate/references/dispatch.md).
+Run the appropriate read-only command at the project root to see effective settings and the `projectKey`. Neither command calls a model.
+
+```powershell
+python -I -B -X utf8 "$HOME/.agents/skills/codebuddy-delegate/scripts/delegate.py" status --project "$PWD"
+```
+
+```sh
+python3 -I -B -X utf8 "$HOME/.agents/skills/codebuddy-delegate/scripts/delegate.py" status --project "$(pwd -P)"
+```
+
+Defaults allow 900 seconds per call, two revisions per task and six reserved calls per batch, including revisions and failed attempts that reserved a slot. **Project grants default to off.** With user approval, use the `projectKey` under `projects` in the local configuration. The grants are `share` for sharing content, `quota` for quota use, `worktree` for autonomous tools and `tests` for self-checks. Use project-relative patterns for `read`, `write` and `deny`. Write access includes reading and denials take priority. After explicit approval for a single run, `--once` leaves no persistent grant. It still respects `solo`, denials, existing path restrictions and project rules. See [commands and configuration examples](codebuddy-delegate/references/dispatch.md).
+
+### Choose an execution mode
+
+Only the dispatcher's `run` action starts CodeBuddy CLI. Before each call, review the task, paths, full selected UTF-8 snapshots including uncommitted edits, and any feedback. Confirm permission to share and spend quota. A mode, sign-in or preview digest grants no authorization. Codex reviews and integrates changes in both modes. The dispatcher never writes back to the source project.
+
+- **Default `candidate`** suits everyday coding. A live CLI run returned candidate files with tools disabled. The dispatcher uses a private temporary directory for requests and diffs without creating a Git worktree.
+- **Optional `worktree`** supports autonomous editing. Only offline integration has passed so far. Text that imitates tool calls is rejected. This mode uses a temporary Git worktree outside the project containing only the selected snapshots, without the source repository's history. Bridge MCP exposes reads and searches within scope and writes to designated files. Both CLI and model must support MCP. With `--checks`, the final write must be followed by successful verification through `verify`. Python compilation, JSON parsing and literal assertions cover only those checks.
+- **Optional Docker tests** require `worktree`, `--checks`, a task `suite` and one-time `--once` approval for the image and test scope. Use the full ID of a verified local Linux image. The runner disables image pulls and networking, mounts selected files read-only and runs a fixed Python or Node test command with a 60-second timeout. The container executes unmerged code. Live Docker execution remains unverified.
+
+### Results and retention
+
+Use one `batch` per request and one `id` per independent task. Record assignments with `plan`. On refusal, timeout or unknown outcome, stop the affected task without automatically resending. Record the reason with `fallback` and continue independent work. Run `check` before integration. Use `finish` with `accepted` only when integrated changes match the candidate, or `rejected` for discarded changes. Report partial adoption separately.
+
+`summary` distinguishes CLI launches, reviewable candidates, full adoption and failures. Self-checks, literal assertions, container suites and Codex-reported tests measure different things. Avoid adding them together or estimating charges or savings from counts. `CODEX_HOME/project-bridge/activity/` holds activity summaries, reasons, counts and reserved batch slots. It covers only actions recorded through the dispatcher.
+
+Private run directories may retain source, paths, responses and diffs. Keep them outside the project and clean up each task's files afterward. A separate directory provides no OS-level isolation. The CLI may add context from its own settings, memory and sessions. For sensitive projects, use Codex only and review Codex's own data settings separately.
 
 ## Inspect project context and optionally sync entries
 
@@ -98,9 +130,9 @@ Check `warnings` first, read the applicable sources listed in `read`, then resol
 
 If your clone still uses the old URL, run `git remote set-url origin https://github.com/heefuture/codex-project-bridge.git` in that clone. Check the branch and working tree, then run `git pull --ff-only`. Use `python -I install.py --upgrade` on Windows or `python3 -I install.py --upgrade` on macOS.
 
-The installer checks managed files and recognizes the earlier Windows release and revision `64d099f`. It stops on unknown versions, conflicting customizations or linked paths and leaves the originals available for review. Reinstalling the same version does not duplicate the instructions.
+The installer recognizes the early Windows release, `64d099f` and the managed files from `fed41f7`, including known smart and economy instruction variants. It stops on conflicting customizations, mixed versions, unknown fingerprints or linked managed paths. Reinstallation preserves user configuration and avoids duplicate instructions.
 
-When an upgrade makes changes, the installer prints the backup path under `CODEX_HOME/workflow-backups`. Before rolling back, confirm that the installed files have no subsequent local edits. Remove only files listed in the backup's `added.json`. Restore the backed-up `skills` contents to `~/.agents/skills/` and the backed-up `AGENTS.md` to `CODEX_HOME` (default `~/.codex`).
+When an upgrade changes files, the installer prints the backup path under `CODEX_HOME/workflow-backups/`. Before rolling back, check for later edits, especially to permissions in newly created configuration. Remove only unchanged additions listed in `added.json`. Map `skills/` entries to `~/.agents/skills/` and resolve `AGENTS.md` and `project-bridge/config.json` relative to `CODEX_HOME`. Restore backed-up originals using the same mapping. Compare conflicts manually to preserve later edits.
 
 ## Offline tests
 
