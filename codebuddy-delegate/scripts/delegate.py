@@ -23,6 +23,9 @@ import routing
 import engine as bridge_tools
 import policy
 import workspace
+import runtime as progress
+import recovery
+import screening
 
 IDENT = re.compile(r'[a-zA-Z0-9_-]{1,48}')
 KINDS = ('implementation', 'refactor', 'fix', 'tests', 'docs', 'small', 'analysis', 'review', 'sensitive')
@@ -36,10 +39,6 @@ Finish with a short summary. A separate reviewer checks changes and integrates t
 """
 
 LIMIT = 240 * 1024
-SECRET = re.compile(
-    r'-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]{16,}'
-    r'|(?i:\b(?:token|password|secret|api[_-]?key|authorization)\b["\']?\s*[=:]\s*["\']?[^\s"\']{8,})'
-)
 BLOCKED = re.compile(
     r'(?i)^(?:\.git|\.ssh|\.aws|\.gnupg|\.env.*|\.npmrc|\.pypirc|\.netrc|\.git-credentials|'
     r'id_(?:rsa|dsa|ecdsa|ed25519).*|.*\.(?:pem|key|pfx|p12|kdbx|jks)|'
@@ -56,6 +55,13 @@ For a small change to a large existing file you may instead use {"path":"relativ
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
+
+
+def screen(value):
+    try:
+        return screening.screen(value)
+    except ValueError:
+        raise ValueError('Screening blocked invalid text or a possible credential. Review locally.') from None
 
 
 def digest(data):
@@ -93,19 +99,19 @@ def relative(name):
     return name
 
 
-def read(p, max_bytes=LIMIT):
+def read_bytes(p, max_bytes=LIMIT):
     st = local(p).stat()
     require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= max_bytes,
             'Only small, regular single-link files are accepted.')
     data = p.read_bytes()
-    require(len(data) <= max_bytes and b'\0' not in data, 'Binary or oversized file.')
+    require(len(data) <= max_bytes, 'Oversized file.')
+    return data
+
+
+def read(p, max_bytes=LIMIT):
+    data = read_bytes(p, max_bytes)
+    require(b'\0' not in data, 'Binary file.')
     return data.decode('utf-8')
-
-
-def screen(value):
-    require(isinstance(value, str) and not SECRET.search(value) and '\0' not in value,
-            'Invalid text or possible secret. Keep this task local.')
-    return value
 
 
 def snapshot(root, paths):
@@ -152,7 +158,16 @@ def reserve(state, cfg):
     # Exclusive slots also bound concurrent launches. Failed/unknown attempts retain a slot.
     batch = state['batch']
     identifiers(batch, state['id'])
-    slots = local(project_data(state['project']) / 'slots' / digest(batch.encode()))
+    root = project_data(state['project'])
+    attempts = local(root / 'attempts')
+    attempts.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Reserve across previews, even if the process dies before the started event.
+    identity = encode([batch, state['id'], state['round']])
+    try:
+        store(attempts / digest(identity), b'claimed')
+    except FileExistsError:
+        raise ValueError('Logical attempt already reserved. Do not resend.') from None
+    slots = local(root / 'slots' / digest(batch.encode()))
     slots.mkdir(mode=0o700, parents=True, exist_ok=True)
     for n in range(cfg['maxCalls']):
         try:
@@ -168,7 +183,7 @@ def plan(args):
     folder = project_data(root)
     cfg = policy.settings(root)
     if args.action == 'status':
-        return dict(version=3, projectKey=policy.key(root), settings=cfg)
+        return dict(version=3, release='3.1', projectKey=policy.key(root), settings=cfg)
     identifiers(args.batch, args.id or 'summary')
     if args.action == 'summary':
         return ledger.summary(folder, args.batch)
@@ -182,8 +197,9 @@ def plan(args):
         ledger.record(folder, args.batch, args.id, 'planned_codex', reason=reason)
     else:
         ledger.record(folder, args.batch, args.id, 'planned_cb')
-    return dict(mode=mode, owner=owner,
-                reason=reason, grantCheck='required at run' if not reason else None)
+    return dict(mode=mode, owner=owner, authorization=cfg['authorization'], reason=reason,
+                grantCheck=('standing' if cfg['share'] and cfg['quota'] and cfg['write']
+                            else 'scope required') if not reason else None)
 
 
 def prepare(args):
@@ -318,7 +334,8 @@ def invoke_cli(run, state, payload, timeout, runtime):
             'NODE_OPTIONS', 'NODE_PATH'} and not k.upper().startswith('CODEX_')}
     shim, options = launcher(env)
     autonomous = state.get('engine') == 'worktree'
-    args = [str(shim), '-p', '--output-format', 'json', '--tools', '', '--strict-mcp-config',
+    args = [str(shim), '-p', '--output-format', 'stream-json', '--verbose',
+            '--include-partial-messages', '--tools', '', '--strict-mcp-config',
             '--setting-sources', 'user', '--permission-mode', 'default',
             '--max-turns', '16' if autonomous else '2']
     if autonomous:
@@ -328,59 +345,74 @@ def invoke_cli(run, state, payload, timeout, runtime):
         args += ['--resume', state['session']]
     cwd = local(run / 'cli')
     require(cwd.is_dir() and not list(cwd.iterdir()), 'Expected an empty CLI directory.')
-    proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, **options)
+    suffix = str(state['round'])
+    out = local(run / ('result-' + suffix + '.jsonl'))
+    err = local(run / ('stderr-' + suffix + '.txt'))
+    # Use files instead of pipes. Even if the CLI blocks on startup, a large
+    # input cannot block the monitor thread on a synchronous Windows write.
+    with tempfile.TemporaryFile(dir=run) as source, out.open('xb') as stdout, err.open('xb') as stderr:
+        source.write(payload)
+        source.seek(0)
+        proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=source, stdout=stdout,
+                                stderr=stderr, **options)
+        try:
+            if 'batch' in state:
+                event(state, 'started')
+                if state['round']:
+                    event(state, 'revision')
+            state['metrics'] = progress.monitor(proc, None, out, err, timeout)
+        except BaseException as exc:
+            if isinstance(exc, progress.MonitorError):
+                state['metrics'] = exc.stats
+            stop_process(proc)
+            raise
+    if err.stat().st_size == 0:
+        err.unlink()
+    require(proc.returncode == 0, f'CLI exited {proc.returncode}. Inspect local result and stderr.')
+    return out.read_bytes()
+
+
+def stop_process(proc):
+    if proc.poll() is not None:
+        return
     try:
-        if 'batch' in state:
-            event(state, 'started')
-            if state['round']:
-                event(state, 'revision')
-        out, err = proc.communicate(payload, timeout=timeout)
-    except BaseException as exc:
         if os.name == 'nt':
             subprocess.run([str(Path(os.environ['SystemRoot']) / 'System32/taskkill.exe'),
                             '/pid', str(proc.pid), '/T', '/F'],
                            capture_output=True, timeout=10, check=False)
         else:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=5)
-        if not isinstance(exc, subprocess.TimeoutExpired):
-            raise
-        raise ValueError('CLI timeout. Check session state. No automatic retry.')
-    if err:
-        store(run / ('stderr-%s.txt' % state['round']), err)
-    store(run / ('result-%s.json' % state['round']), out)
-    require(proc.returncode == 0, f'CLI exited {proc.returncode}. Inspect local result and stderr.')
-    return out
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait(timeout=5)
 
 
-def decode(raw, state, run=None):
-    # Some Windows builds prepend a diagnostic and emit the entire event array.
-    output = raw.decode('utf-8-sig').strip()
-    while output.startswith('PowerShell version detection failed for '):
-        output = output.partition('\n')[2].lstrip()
-    result = json.loads(output)
-    if isinstance(result, list):
-        require(result and result[-1].get('type') == 'result', 'Missing final result event.')
-        result = result[-1]
+def final_answer(raw, state):
+    result = recovery.final_result(raw)
     require(not result.get('permission_denials'), 'Tool permission was denied.')
     require(isinstance(result, dict) and not result.get('is_error') and
             result.get('subtype', 'success') == 'success', 'CLI returned a failure.')
     sid = result.get('session_id')
     require(isinstance(sid, str) and SESSION.fullmatch(sid) and
             (not state['round'] or sid == state['session']), 'Unexpected CLI session.')
-    answer = result['result'].strip()
+    require(isinstance(result.get('result'), str), 'Expected textual result.')
+    usage = result.get('usage')
+    tokens = usage.get('output_tokens') if isinstance(usage, dict) else None
+    if type(tokens) is int and 0 <= tokens <= 2**63 - 1:
+        state.setdefault('metrics', {})['output_tokens'] = tokens
+    return sid, result['result'].strip()
+
+
+def decode(raw, state, run=None):
+    sid, answer = final_answer(raw, state)
     if state.get('engine') == 'worktree':
         return collect_work(run, state, sid, answer)
-    if answer.startswith('```') and answer.endswith('```'):
-        answer = re.sub(r'^```(?:json)?\s*', '', answer[:-3], flags=re.I)
-    packet = json.loads(answer)
-    require(isinstance(packet['files'], list) and isinstance(packet['summary'], str), 'Invalid reply.')
+    apply_packet(state, sid, recovery.candidate_packet(answer))
+
+
+def apply_packet(state, sid, packet):
     current = dict(state['current'])
     seen = set()
     for item in packet['files']:
@@ -406,7 +438,50 @@ def decode(raw, state, run=None):
         current[name] = after
     require(current != state['current'], 'No changes returned. Inspect the local result.')
     require(len(encode(current)) <= LIMIT, 'Candidate exceeds limit. Handle locally.')
-    state.update(current=current, session=sid, summary=packet['summary'][:400], status='ready')
+    state.update(current=current, session=sid, summary=screen(packet['summary'])[:400], status='ready')
+
+
+def recover(run, state):
+    """Explicit, offline review of complete files. Never resend or promote to full success."""
+    require(state['status'] == 'stopped' and state['engine'] == 'candidate'
+            and state.get('failure') in ('invalid_reply','screening','idle_timeout','hard_timeout'),
+            'No eligible stopped candidate.')
+    verify(run, state)
+    raw = read_bytes(run / ('result-%s.jsonl' % state['round']), progress.MAX_OUTPUT_BYTES)
+    require(digest(raw) == state.get('outputDigest'), 'Saved output changed.')
+    try:
+        _, answer = final_answer(raw, state)
+    except ValueError:
+        if not state['failure'].endswith('_timeout'):
+            raise
+        answer = recovery.interrupted_answer(raw, state['session'])
+    try:
+        items = recovery.candidate_packet(answer)['files']
+    except ValueError:
+        # A complete but invalid object (including duplicate keys) is not a truncation.
+        try:
+            json.loads(answer.strip().removeprefix('```json').removeprefix('```').removesuffix('```'))
+        except json.JSONDecodeError:
+            items = recovery.salvage(answer)
+        else:
+            raise ValueError('Ambiguous complete reply.')
+    require(items and len(items) <= 40, 'No complete file objects to recover.')
+    names = [relative(i['path']) for i in items]
+    require(len(set(names)) == len(names) and set(names) <= set(state['task']['write']),
+            'Out-of-scope or repeated output.')
+    kept = 0
+    for item in items:
+        try:
+            apply_packet(state, None, dict(files=[item], summary='Offline recovery. Review every change.'))
+        except (ValueError, TypeError, AttributeError, KeyError):
+            continue
+        kept += 1
+    require(kept, 'No safe complete changes recovered.')
+    state.update(recovered=True, omitted=len(items)-kept)
+    result = review(run, state, create=True)
+    save(run, state)
+    event(state, 'recovered')
+    return result
 
 
 def collect_work(run, state, sid, answer):
@@ -436,7 +511,7 @@ def collect_work(run, state, sid, answer):
         event(state, 'cb_tests', count=tests)
     if 'suite' in state['task']:
         event(state, 'cb_suites', count=1)
-    state.update(current=changes, session=sid, summary=answer[:400], status='ready', checksPassed=count)
+    state.update(current=changes, session=sid, summary=screen(answer)[:400], status='ready', checksPassed=count)
 
 
 def verify(run, state):
@@ -479,6 +554,8 @@ def review(run, state, create=False):
     require(read(patch, 4 * LIMIT) == ''.join(patches), 'Review diff changed.')
     return dict(status='review', revision=state['round'], changed=changed, candidate=str(folder),
                 diff=str(patch), untrustedSummary=state['summary'], projectWritten=False,
+                recovered=state.get('recovered',False), omitted=state.get('omitted',0),
+                metrics=state.get('metrics',{}),
                 testsRun=bool(state['task'].get('assertions') or state['task'].get('suite')),
                 suite=state['task'].get('suite',{}).get('runner'),
                 checksPassed=state.get('checksPassed', 0), engine=state['engine'], id=state['id'], batch=state['batch'])
@@ -496,15 +573,20 @@ def execute(args):
     require(isinstance(state['round'], int) and 0 <= state['round'] <= 2, 'Invalid round.')
     if args.action == 'check':
         return review(run, state)
+    if args.action == 'recover':
+        return recover(run, state)
     if args.action == 'finish':
         require(state['status'] == 'ready' and args.outcome, 'Expected a reviewed task and --outcome.')
         require(0 <= args.tests <= 100000, 'Invalid local test count.')
-        if args.outcome == 'accepted':
+        if args.outcome in ('accepted', 'partial'):
             root = local(state['project'])
             changed = [n for n in state['current'] if state['current'][n] != state['base'][n]]
-            require(changed and all(n in state['task']['write'] for n in changed)
-                    and snapshot(root, changed) == {n: state['current'][n] for n in changed},
-                    'Exact integration not verified. Report partial edits separately.')
+            require(changed and set(changed) <= set(state['task']['write']), 'Invalid candidate scope.')
+            actual = snapshot(root, changed)
+            matches = sum(actual[n] == state['current'][n] for n in changed)
+            complete = matches == len(changed) and not state.get('recovered')
+            require(matches and complete == (args.outcome == 'accepted'),
+                    'Expected exact adoption or at least one exact file for partial adoption.')
         store(run / 'finished.lock', b'closed')
         event(state, args.outcome)
         if args.tests:
@@ -514,6 +596,7 @@ def execute(args):
         return dict(status=args.outcome, reportedTests=args.tests)
     cfg = policy.settings(Path(state['project']))
     if args.action == 'revise':
+        require(not state.get('recovered'), 'Recovered files are for local review only.')
         require(state['round'] < cfg['maxRevisions'], 'Revision limit reached. Finish locally.')
         review(run, state)
         feedback = screen(read(local(args.feedback), 12000).lstrip('\ufeff'))
@@ -540,32 +623,56 @@ def execute(args):
         save(run, state)
         raise
     store(run / ('sent-%s.lock' % state['round']), b'consumed')
-    state['status'] = 'running'
+    state.update(status='running',metrics={})
+    state.pop('outputDigest', None)
     save(run, state)
+    stage = 'launch'
     try:
         raw = invoke(run, state, payload, timeout)
+        stage = 'invalid_reply'
         decode(raw, state, run)
+        stage = 'review'
         result = review(run, state, create=True)
         event(state, 'completed')
-    except Exception:
-        state['status'] = 'stopped'
+    except Exception as exc:
+        if isinstance(exc, progress.MonitorError):
+            stage = exc.reason
+        elif str(exc).startswith('CLI exited'):
+            stage = 'cli_exit'
+        elif str(exc).startswith(('No bridge tool evidence', 'No verified worktree edit')):
+            stage = 'missing_tools'
+        elif str(exc).startswith('Screening'):
+            stage = 'screening'
+        state.update(status='stopped',failure=stage)
+        output = local(run / ('result-%s.jsonl' % state['round']))
+        if output.is_file() and output.stat().st_size <= progress.MAX_OUTPUT_BYTES:
+            state['outputDigest'] = digest(read_bytes(output, progress.MAX_OUTPUT_BYTES))
         save(run, state)
-        event(state, 'failed')
+        event(state, 'failed', reason=stage)
         raise
+    finally:
+        stats = state.get('metrics', {})
+        for key in ('elapsed_ms','stdout_bytes','output_tokens','first_ms'):
+            if stats.get(key) is not None:
+                event(state, key, count=stats[key])
+        if stats.get('first_ms') is not None:
+            event(state, 'first_samples', count=1)
+        if stats.get('soft_extended'):
+            event(state, 'soft_extensions', count=1)
     save(run, state)
     return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('action', choices=('status','plan','prepare','run','check','revise','finish','fallback','summary'))
+    parser.add_argument('action', choices=('status','plan','prepare','run','check','recover','revise','finish','fallback','summary'))
     for flag in ('project', 'task', 'rundir', 'feedback', 'approvedhash','batch','id'):
         parser.add_argument('--' + flag)
     parser.add_argument('--engine', choices=('candidate','worktree'), default='candidate')
     parser.add_argument('--kind', choices=KINDS, default='implementation')
     parser.add_argument('--mode', choices=('economy','smart','solo'))
     parser.add_argument('--reason', choices=REASONS)
-    parser.add_argument('--outcome', choices=('accepted','rejected'))
+    parser.add_argument('--outcome', choices=('accepted','partial','rejected'))
     parser.add_argument('--tests', type=int, default=0)
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--checks', action='store_true')
@@ -574,7 +681,7 @@ if __name__ == '__main__':
         args = parser.parse_args()
         require(not args.mode or args.action == 'plan', '--mode is only for plan.')
         print(encode(execute(args)).decode())
-    except (ValueError, TypeError, AttributeError, KeyError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, TypeError, AttributeError, KeyError, OSError, RecursionError, subprocess.SubprocessError) as error:
         detail = str(error) if type(error) == ValueError or isinstance(error, OSError) else type(error).__name__
         print(json.dumps(dict(status='stopped', detail=detail, projectWritten=False)), file=sys.stderr)
         sys.exit(1)

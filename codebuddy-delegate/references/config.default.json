@@ -1,1 +1,1 @@
-{"version":3,"mode":"economy","timeoutSeconds":900,"maxRevisions":2,"maxCalls":6,"projects":{}}
+{"version":3,"authorization":"trusted","mode":"economy","timeoutSeconds":900,"maxRevisions":2,"maxCalls":6,"projects":{}}

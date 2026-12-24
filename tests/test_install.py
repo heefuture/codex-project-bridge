@@ -64,25 +64,98 @@ class Install(unittest.TestCase):
             '28897be7f481925b829b86c0759839830f2b492ac3f0867a5d1f107cf18623bc',
             'c84c253a838ea889303e0dffd2835f7af5f1d353b88527afac8a66db616c52f1',
             'bfc8befafba681c7f6d6460cb920b5350b7938119ed6bbffa4927ea8f7203df9',
+            '8f61de0b9b58984c9cebea21f1426c71b964eccfea49a4f3b7f810517942d348',
         }.issubset(install.PREVIOUS['codebuddy-delegate']))
         self.assertIn('20c1756059b395b983fab14c4cb3e40f6f547fd46cac3dbf1082251ea1386ff1',
                       install.PREVIOUS['project-bootstrap'])
+        self.assertIn('738c7cad4bd41e88cb10a8c3bab49efac80f972c35217b9ee1451b0f56fd60f0',
+                      install.PREVIOUS['project-bootstrap'])
+        self.assertEqual(install.V3_GUIDE,
+                         '8b3cf219ba08597c84f285422ed826ed0871b12d0fb73030fcfd41c9d6850dac')
         self.assertEqual(install.OLD_GUIDE,
                          '4f4082e8fef0b44220652f1fa19b52b0dda9980c4634433b4bf6cab5e24acad4')
         self.assertEqual(install.PREVIOUS_GUIDE,
                          '96848f4cc1afe28b3647c6156062fecd555f329f8144d50bb504092eb9978da8')
 
-    def test_cli_custom_codex_home(self):
+    def cli(self, *args):
         env = dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home), CODEX_HOME=str(self.codex))
-        for args in [[], ['--upgrade']]:
-            subprocess.run([sys.executable, '-I', ROOT / 'install.py', *args], env=env, check=True)
+        return subprocess.run([sys.executable, '-I', '-B', '-X', 'utf8', ROOT / 'install.py', *args],
+                              env=env, capture_output=True, encoding='utf-8', check=True).stdout
+
+    def test_cli_custom_codex_home(self):
+        notice = self.cli()
+        self.assertIn('Global authorization: trusted', notice)
+        self.assertIn('permission to share', notice)
+        self.assertIn('existing quota', notice)
+        self.assertIn('--upgrade --authorization strict', notice)
+        self.cli('--upgrade')
         self.assertFalse((self.home / '.codex').exists())
         self.assertEqual(self.guide.read_text(encoding='utf-8').strip(), self.rule)
         self.assertEqual(self.config.read_bytes(), self.default_config.read_bytes())
+        self.assertEqual(json.loads(self.config.read_bytes())['authorization'], 'trusted')
         self.assertFalse((self.codex / 'workflow-backups').exists())
         for skill, files in install.SKILLS.items():
             for name in files:
                 self.assertEqual((self.skills / skill / name).read_bytes(), (ROOT / skill / name).read_bytes())
+
+    def test_explicit_switch_preserves_project_overrides_and_backs_up(self):
+        notice = self.cli('--authorization', 'strict')
+        self.assertIn('Global authorization: strict', notice)
+        self.assertNotIn('existing quota', notice)
+        settings = json.loads(self.config.read_bytes())
+        self.assertEqual(settings['authorization'], 'strict')
+        settings['mode'] = 'solo'
+        settings['projects'] = {'a' * 64: {'authorization': 'strict', 'deny': ['private/**']},
+                                'b' * 64: {'authorization': 'trusted', 'maxCalls': 1}}
+        original = json.dumps(settings, indent=2).encode() + b'\r\n'
+        self.config.write_bytes(original)
+        self.cli('--upgrade', '--authorization', 'trusted')
+        self.assertEqual(json.loads(self.config.read_bytes()), dict(settings, authorization='trusted'))
+        saved, = (self.codex / 'workflow-backups').iterdir()
+        self.assertEqual((saved / install.CONFIG).read_bytes(), original)
+        self.cli('--upgrade', '--authorization', 'trusted')
+        self.assertEqual(list((self.codex / 'workflow-backups').iterdir()), [saved])
+        self.cli('--authorization', 'strict')
+        self.assertEqual(json.loads(self.config.read_bytes()), settings)
+        self.assertEqual(len(list((self.codex / 'workflow-backups').iterdir())), 2)
+
+    def test_v3_upgrade_keeps_existing_config_and_adds_managed_scripts(self):
+        files = {name: ('v3 ' + name).encode() for name in install.V3_DELEGATE}
+        self.write_files(self.delegate, files)
+        self.config.parent.mkdir(parents=True)
+        raw = b'\xef\xbb\xbf{ "version": 3, "mode": "smart" }\r\n'
+        self.config.write_bytes(raw)
+        with patch.dict(install.PREVIOUS, {'codebuddy-delegate': {install.fingerprint(files)}}):
+            with self.assertRaisesRegex(SystemExit, '--upgrade'):
+                install.install(self.home, self.codex)
+            saved = self.upgrade()
+        self.assertEqual(self.config.read_bytes(), raw)
+        self.assertEqual((saved / install.CONFIG).read_bytes(), raw)
+        self.assertIn('Global authorization: strict', self.cli('--upgrade'))
+        added = json.loads((saved / 'added.json').read_bytes())
+        for script in ['screening.py', 'runtime.py', 'recovery.py']:
+            path = Path('scripts') / script
+            self.assertIn('skills/codebuddy-delegate/' + path.as_posix(), added)
+            self.assertEqual((self.delegate / path).read_bytes(),
+                             (ROOT / 'codebuddy-delegate' / path).read_bytes())
+
+    def test_missing_config_on_reinstall_does_not_enable_trust(self):
+        self.cli('--authorization', 'strict')
+        self.config.unlink()
+        self.cli()
+        self.assertEqual(json.loads(self.config.read_bytes())['authorization'], 'strict')
+
+    def test_v3_mixed_with_one_new_script_is_rejected(self):
+        files = {name: ('v3 ' + name).encode() for name in install.V3_DELEGATE}
+        self.write_files(self.delegate, files)
+        extra = self.delegate / 'scripts/runtime.py'
+        extra.write_bytes(b'personal')
+        with patch.dict(install.PREVIOUS, {'codebuddy-delegate': {install.fingerprint(files)}}):
+            with self.assertRaisesRegex(SystemExit, 'mixed'):
+                self.upgrade()
+        self.assertEqual(extra.read_bytes(), b'personal')
+        self.assertFalse(self.config.exists())
+        self.assertFalse((self.codex / 'workflow-backups').exists())
 
     def test_upgrade_preserves_extras_and_creates_recoverable_backup(self):
         self.legacy()
@@ -109,7 +182,8 @@ class Install(unittest.TestCase):
         self.assertCountEqual(added, expected_added)
         self.assertFalse((saved / 'project-bridge/config.json').exists())
         self.assertEqual(note.read_bytes(), b'personal')
-        self.assertEqual(self.config.read_bytes(), self.default_config.read_bytes())
+        self.assertEqual(json.loads(self.config.read_bytes()),
+                         dict(json.loads(self.default_config.read_bytes()), authorization='strict'))
         expected = b'\xef\xbb\xbfkeep\r\n' + self.rule.replace('\n', '\r\n').encode() + b'\r\nend'
         self.assertEqual(self.guide.read_bytes(), expected)
         for skill, files in install.SKILLS.items():
@@ -130,9 +204,9 @@ class Install(unittest.TestCase):
         guide_bytes = (b'\xef\xbb\xbfkeep\r\n' +
                        old_guide.replace('\n', '\r\n').encode() + b'\r\nend')
         self.guide.write_bytes(guide_bytes)
-        invalid = b'{not json\r\n'
+        original_config = b'{ "version": 3, "mode": "solo" }\r\n'
         self.config.parent.mkdir(parents=True)
-        self.config.write_bytes(invalid)
+        self.config.write_bytes(original_config)
         previous = patch.dict(install.PREVIOUS, {
             'codebuddy-delegate': {install.fingerprint(delegate_files)},
             'project-bootstrap': {install.fingerprint(bootstrap_files)},
@@ -145,9 +219,9 @@ class Install(unittest.TestCase):
         saved = self.upgrade()
         expected = b'\xef\xbb\xbfkeep\r\n' + self.rule.replace('\n', '\r\n').encode() + b'\r\nend'
         self.assertEqual(self.guide.read_bytes(), expected)
-        self.assertEqual(self.config.read_bytes(), invalid)
+        self.assertEqual(self.config.read_bytes(), original_config)
         self.assertEqual((saved / 'AGENTS.md').read_bytes(), guide_bytes)
-        self.assertEqual((saved / 'project-bridge/config.json').read_bytes(), invalid)
+        self.assertEqual((saved / 'project-bridge/config.json').read_bytes(), original_config)
         for name in OLD_DELEGATE_FILES:
             self.assertEqual((saved / 'skills/codebuddy-delegate' / name).read_bytes(),
                              delegate_files[name])
@@ -158,7 +232,7 @@ class Install(unittest.TestCase):
         new_delegate = [f for f in install.SKILLS['codebuddy-delegate'] if f not in OLD_DELEGATE_FILES]
         self.assertCountEqual(added, ['skills/codebuddy-delegate/' + f for f in new_delegate])
         self.assertIsNone(self.upgrade())
-        self.assertEqual(self.config.read_bytes(), invalid)
+        self.assertEqual(self.config.read_bytes(), original_config)
         self.assertEqual(len(list((self.codex / 'workflow-backups').iterdir())), 1)
 
     def test_unknown_skill_stops_before_any_write(self):
@@ -311,27 +385,67 @@ class Install(unittest.TestCase):
         self.assertFalse(self.skills.exists())
         self.assertFalse(self.guide.exists())
 
-    def test_existing_invalid_config_preserved_on_fresh_install(self):
-        invalid = b'{not json\r\n'
+    def test_invalid_config_rejected_before_any_writes(self):
         self.config.parent.mkdir(parents=True)
-        self.config.write_bytes(invalid)
-        self.assertIsNone(install.install(self.home, self.codex))
-        self.assertEqual(self.config.read_bytes(), invalid)
-        self.assertEqual(self.guide.read_text(encoding='utf-8').strip(), self.rule)
-        for skill, files in install.SKILLS.items():
-            for name in files:
-                self.assertEqual((self.skills / skill / name).read_bytes(), (ROOT / skill / name).read_bytes())
+        bad_project = json.dumps({'projects': {'a' * 64: {'authorization': False}}}).encode()
+        for invalid in (b'{not json\r\n', b'\xff', b'{"version":4}', b'{"unknown":false}',
+                        b'{"authorization":"trusted","authorization":"strict"}',
+                        b'{"authorization":null}', b'{"authorization":"other"}',
+                        bad_project, b'{}' + b' ' * (1 << 20)):
+            with self.subTest(sample=invalid[:40]):
+                self.config.write_bytes(invalid)
+                with self.assertRaisesRegex(SystemExit, 'Invalid configuration'):
+                    install.install(self.home, self.codex)
+                with self.assertRaisesRegex(SystemExit, 'Invalid configuration'):
+                    install.install(self.home, self.codex, upgrade=True, authorization='trusted')
+                self.assertEqual(self.config.read_bytes(), invalid)
+        self.assertFalse(self.guide.exists())
+        self.assertFalse(self.skills.exists())
         self.assertFalse((self.codex / 'workflow-backups').exists())
 
-    def test_config_created_and_invalid_existing_not_rewritten_on_idempotent_upgrade(self):
+    def test_invalid_existing_not_rewritten_on_idempotent_upgrade(self):
         self.assertIsNone(install.install(self.home, self.codex))
         self.assertEqual(self.config.read_bytes(), self.default_config.read_bytes())
         self.assertIsNone(install.install(self.home, self.codex))
         invalid = b'invalid'
         self.config.write_bytes(invalid)
-        self.assertIsNone(self.upgrade())
+        with self.assertRaisesRegex(SystemExit, 'Invalid configuration'):
+            self.upgrade()
         self.assertEqual(self.config.read_bytes(), invalid)
         self.assertFalse((self.codex / 'workflow-backups').exists())
+
+    def test_config_bytes_rejects_invalid_choice_and_oversized_result(self):
+        with self.assertRaisesRegex(SystemExit, 'Unsupported'):
+            install.config_bytes(b'{}', {}, 'other')
+        data = {'projects': {'a' * 64: {'deny': ['x' * ((1 << 20) - 100)]}}}
+        raw = json.dumps(data, separators=(',', ':')).encode()
+        self.assertLess(len(raw), 1 << 20)
+        with self.assertRaisesRegex(SystemExit, 'exceeds'):
+            install.config_bytes(raw, data, 'trusted')
+
+    def test_authorization_switch_failure_rolls_back_upgrade(self):
+        self.legacy()
+        guide = self.guide.read_bytes()
+        original = b'{"mode":"smart"}\r\n'
+        self.config.parent.mkdir(parents=True)
+        self.config.write_bytes(original)
+        real_replace = os.replace
+
+        def fail_on_config(src, dest):
+            if dest == self.config:
+                raise OSError('atomic replace failed')
+            real_replace(src, dest)
+
+        with patch.object(install.os, 'replace', side_effect=fail_on_config):
+            with self.assertRaisesRegex(OSError, 'atomic replace failed'):
+                install.install(self.home, self.codex, upgrade=True, authorization='trusted')
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(list(self.config.parent.iterdir()), [self.config])
+        self.assertEqual(self.guide.read_bytes(), guide)
+        self.assertEqual((self.delegate / 'SKILL.md').read_bytes(), b'old SKILL.md')
+        self.assertFalse(self.bootstrap.exists())
+        saved, = (self.codex / 'workflow-backups').iterdir()
+        self.assertEqual((saved / install.CONFIG).read_bytes(), original)
 
     def test_write_failure_rolls_back_new_and_replaced_files(self):
         self.legacy()

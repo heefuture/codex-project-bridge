@@ -13,6 +13,7 @@ import policy
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = {
     "version": 3,
+    "authorization": "trusted",
     "mode": "economy",
     "timeoutSeconds": 900,
     "maxRevisions": 2,
@@ -56,6 +57,7 @@ class PolicyTests(unittest.TestCase):
         }
         expected.update(
             {
+                "authorization": "strict",
                 "share": False,
                 "quota": False,
                 "worktree": False,
@@ -76,6 +78,98 @@ class PolicyTests(unittest.TestCase):
         cfg = policy.settings(self.project)
         self.assertEqual(cfg["mode"], "economy")
         self.assertFalse(self.config_dir.exists())
+
+    def test_trusted_install_and_legacy_config(self):
+        self.write_config(DEFAULT_CONFIG)
+        cfg = policy.settings(self.project)
+        self.assertEqual(cfg["authorization"], "trusted")
+        for field in ("share", "quota", "worktree", "tests"):
+            self.assertIs(cfg[field], True)
+        self.assertEqual((cfg["read"], cfg["write"], cfg["deny"]), (["**"], ["**"], []))
+        task = {"read": ["README.md"], "write": ["lib/nested/app.py"]}
+        policy.enforce(cfg, task, "worktree", allow_tests=True)
+        for options in ({}, {"authorization": "strict"}):
+            with self.subTest(options=options):
+                cfg = self.settings_for(**options)
+                self.assertEqual(cfg["authorization"], "strict")
+                with self.assertRaises(ValueError):
+                    policy.enforce(cfg, task, "candidate")
+                policy.enforce(cfg, task, "worktree", once=True, allow_tests=True)
+
+    def test_volume_spelling_preserves_project_restrictions(self):
+        self.settings_for({"mode":"solo"}, authorization="trusted")
+        alias = self.project.parent / "PROJECT"
+        with patch.object(policy, "_physical_name", return_value=self.project.resolve()):
+            self.assertEqual(policy.key(alias), self.project_key)
+            self.assertEqual(policy.settings(alias)["mode"], "solo")
+
+    def test_global_trust_does_not_expand_project_grants(self):
+        for entry in ({}, {"mode": "smart"}, {"authorization": "strict"}, {"read": ["app/**"]}):
+            with self.subTest(entry=entry):
+                cfg = self.settings_for(entry, authorization="trusted")
+                self.assertEqual(cfg["authorization"], "strict")
+                self.assertFalse(cfg["share"])
+                self.assertEqual(cfg["read"], entry.get("read", []))
+                self.assertEqual(cfg["write"], [])
+                self.assertEqual(policy.settings(self.project.parent)["authorization"], "trusted")
+
+    def test_trusted_grants_respect_explicit_false(self):
+        for field in ("share", "quota", "worktree", "tests"):
+            cfg = self.settings_for({"authorization": "trusted", field: False}, authorization="strict")
+            self.assertEqual(cfg["authorization"], "trusted")
+            self.assertIs(cfg[field], False)
+            for once in (True, False):
+                with self.subTest(field=field, once=once), self.assertRaises(ValueError):
+                    policy.enforce(cfg, {"write": ["a.py"]}, "worktree", once=once, allow_tests=True)
+            if field in ("worktree", "tests"):
+                policy.enforce(cfg, {"write": ["a.py"]}, "candidate")
+
+    def test_trusted_allowlists_deny_and_solo(self):
+        read_only = self.settings_for({"authorization": "trusted", "read": ["src/**"]})
+        write_only = self.settings_for({"authorization": "trusted", "write": ["out/**"]})
+        denied = self.settings_for({"authorization": "trusted", "deny": ["private/**"]})
+        solo = self.settings_for({"authorization": "trusted", "mode": "smart"}, mode="solo")
+        self.assertEqual(read_only["write"], [])
+        self.assertEqual(write_only["read"], [])
+        policy.enforce(read_only, {"read": ["src/main.py"]}, "candidate")
+        policy.enforce(write_only, {"read": ["out/a"], "write": ["out/b"]}, "candidate")
+        policy.enforce(denied, {"write": ["out/data"]}, "candidate")
+        for cfg, task in (
+            (read_only, {"write": ["src/main.py"]}),
+            (write_only, {"read": ["src/main.py"]}),
+            (denied, {"write": ["private/data"]}),
+            (denied, {"read": ["PRIVATE/data"]}),
+            (solo, {"write": ["out/data"]}),
+        ):
+            for once in (True, False):
+                with self.subTest(task=task, once=once), self.assertRaises(ValueError):
+                    policy.enforce(cfg, task, "candidate", once=once)
+
+    def test_empty_allowlists_are_explicit_restrictions(self):
+        for authorization in ("strict", "trusted"):
+            for lists in ({"read": []}, {"write": []}, {"read": [], "write": []}):
+                cfg = self.settings_for({"authorization": authorization, **lists})
+                self.assertTrue(cfg["pathsRestricted"])
+                self.assertEqual((cfg["read"], cfg["write"]), ([], []))
+                for field in ("read", "write"):
+                    with self.subTest(cfg=cfg, field=field), self.assertRaises(ValueError):
+                        policy.enforce(cfg, {field: ["a.py"]}, "candidate", once=True)
+
+    def test_config_parser_and_authorization_validation(self):
+        raw = json.dumps(DEFAULT_CONFIG).encode("utf-8-sig")
+        self.assertEqual(policy.parse_config(raw, require_all=True), DEFAULT_CONFIG)
+        with self.assertRaises(ValueError):
+            policy.parse_config(b'{"version":3}', require_all=True)
+        for raw in (b'{"authorization":"strict","authorization":"trusted"}',
+                    b'{"version":NaN}', b'\xff', b'{}' + b' ' * (1 << 20)):
+            with self.assertRaises(ValueError):
+                policy.parse_config(raw, require_all=False)
+        for value in (True, None, "TRUSTED", "auto", "", [], {}):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self.settings_for(authorization=value)
+                with self.assertRaises(ValueError):
+                    self.settings_for({"authorization": value})
 
     def test_global_merge_and_selected_project_only(self):
         other_key = "0" * 64

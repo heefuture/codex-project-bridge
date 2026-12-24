@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Status','Plan','Prepare','Run','Check','Revise','Finish','Fallback','Summary')][string] $Action,
+    [Parameter(Mandatory)][ValidateSet('Status','Plan','Prepare','Run','Check','Recover','Revise','Finish','Fallback','Summary')][string] $Action,
     [string] $Project,
     [string] $Task,
     [string] $RunDir,

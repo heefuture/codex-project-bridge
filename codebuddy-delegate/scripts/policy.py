@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import sys
 import unicodedata
 from pathlib import Path, PurePosixPath
 
@@ -16,9 +17,9 @@ _GLOBAL_FIELDS = ("version", "mode", "timeoutSeconds", "maxRevisions", "maxCalls
 _PROJECT_SWITCH_FIELDS = ("mode", "timeoutSeconds", "maxRevisions", "maxCalls")
 _PROJECT_BOOL_FIELDS = ("share", "quota", "worktree", "tests")
 _PROJECT_LIST_FIELDS = ("read", "write", "deny")
-_TOP_LEVEL_FIELDS = frozenset((*_GLOBAL_FIELDS, "projects"))
+_TOP_LEVEL_FIELDS = frozenset((*_GLOBAL_FIELDS, "authorization", "projects"))
 _PROJECT_FIELDS = frozenset(
-    (*_PROJECT_SWITCH_FIELDS, *_PROJECT_BOOL_FIELDS, *_PROJECT_LIST_FIELDS)
+    (*_PROJECT_SWITCH_FIELDS, *_PROJECT_BOOL_FIELDS, *_PROJECT_LIST_FIELDS, "authorization")
 )
 _MODES = frozenset(("economy", "smart", "solo"))
 _DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "references" / "config.default.json"
@@ -32,9 +33,42 @@ def home() -> Path:
     return base / "project-bridge"
 
 
-def key(project: Path) -> str:
-    normalized = os.path.normcase(str(Path(project).resolve()))
+def _physical_name(project: Path) -> Path:
+    if sys.platform != "darwin":
+        return project
+    # Ask the volume for the stored spelling. Case folding would conflate
+    # separate directories on case-sensitive APFS volumes.
+    import fcntl
+    if not hasattr(fcntl, "F_GETPATH"):
+        stored = Path(project.anchor)
+        for part in project.parts[1:]:
+            target = stored / part
+            with os.scandir(stored) as children:
+                actual = next((Path(child.path) for child in children
+                               if child.is_dir(follow_symlinks=False)
+                               and Path(child.path).samefile(target)), None)
+            if actual is None:
+                raise ValueError("unknown project directory")
+            stored = actual
+        return stored
+    fd = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        name = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+        physical = Path(os.fsdecode(name))
+        if not physical.is_absolute() or not physical.samefile(project):
+            raise ValueError("ambiguous project directory")
+        return physical
+    finally:
+        os.close(fd)
+
+
+def _path_key(project: Path) -> str:
+    normalized = os.path.normcase(str(project))
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def key(project: Path) -> str:
+    return _path_key(_physical_name(Path(project).resolve()))
 
 
 def _is_junction(path: Path) -> bool:
@@ -108,6 +142,10 @@ def _read_config(path: Path, *, optional: bool):
         raise
     except OSError as exc:
         raise ValueError("config unavailable") from exc
+    return parse_config(raw, require_all=not optional)
+
+
+def parse_config(raw: bytes, *, require_all: bool) -> dict:
     if len(raw) > _MAX_CONFIG_BYTES:
         raise ValueError("config too large")
     try:
@@ -115,18 +153,25 @@ def _read_config(path: Path, *, optional: bool):
     except UnicodeDecodeError as exc:
         raise ValueError("invalid config encoding") from exc
     try:
-        return json.loads(
+        data = json.loads(
             text,
             object_pairs_hook=_unique_object,
             parse_constant=_reject_constant,
         )
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ValueError("invalid config JSON") from exc
+    _validate_config(data, require_all=require_all)
+    return data
 
 
 def _validate_mode(value) -> None:
     if not isinstance(value, str) or value not in _MODES:
         raise ValueError("invalid mode")
+
+
+def _validate_authorization(value) -> None:
+    if value not in ("strict", "trusted"):
+        raise ValueError("invalid authorization")
 
 
 def _validate_int(value, minimum: int, maximum: int) -> None:
@@ -154,6 +199,8 @@ def _validate_patterns(value) -> None:
 def _validate_project(entry) -> None:
     if not isinstance(entry, dict) or not set(entry) <= _PROJECT_FIELDS:
         raise ValueError("invalid project config")
+    if "authorization" in entry:
+        _validate_authorization(entry["authorization"])
     if "mode" in entry:
         _validate_mode(entry["mode"])
     if "timeoutSeconds" in entry:
@@ -181,6 +228,8 @@ def _validate_config(data, *, require_all: bool) -> None:
             raise ValueError("incomplete config")
     if "version" in data and (type(data["version"]) is not int or data["version"] != 3):
         raise ValueError("invalid config version")
+    if "authorization" in data:
+        _validate_authorization(data["authorization"])
     if "mode" in data:
         _validate_mode(data["mode"])
     if "timeoutSeconds" in data:
@@ -240,29 +289,37 @@ def _matches(path: str, patterns: list[str]) -> bool:
 
 def settings(project: Path) -> dict:
     template = _read_config(_DEFAULT_CONFIG, optional=False)
-    _validate_config(template, require_all=True)
     user = _read_config(home() / "config.json", optional=True)
     if user is _MISSING:
-        config = {field: template[field] for field in _GLOBAL_FIELDS}
-        projects = template["projects"]
-    else:
-        _validate_config(user, require_all=False)
-        config = {field: template[field] for field in _GLOBAL_FIELDS}
-        for field in _GLOBAL_FIELDS:
-            if field in user:
-                config[field] = user[field]
-        projects = user.get("projects", {})
-    entry = projects.get(key(project), {})
-    result = dict(config)
+        user = {}
+    result = {field: user.get(field, template[field]) for field in _GLOBAL_FIELDS}
+    # The install template cannot confer trust. Even an empty project entry
+    # has its own authorization boundary, independent of global grants.
+    projects = user.get("projects", {})
+    canonical = key(project)
+    legacy = _path_key(Path(project).resolve())
+    if canonical != legacy and canonical in projects and legacy in projects:
+        raise ValueError("conflicting project aliases")
+    entry = projects.get(canonical, projects.get(legacy))
+    scope = user if entry is None else entry
+    result["authorization"] = scope.get("authorization", "strict")
+    trusted = result["authorization"] == "trusted"
+    entry = entry or {}
+    global_mode = result["mode"]
     for field in _PROJECT_SWITCH_FIELDS:
         if field in entry:
             result[field] = entry[field]
-    if config["mode"] == "solo":
+    if global_mode == "solo":
         result["mode"] = "solo"
     for field in _PROJECT_BOOL_FIELDS:
-        result[field] = entry.get(field, False)
-    for field in _PROJECT_LIST_FIELDS:
-        result[field] = list(entry.get(field, []))
+        result[field] = entry.get(field, trusted)
+    # Preserve explicit empty lists for --once, which may fill missing grants.
+    restricted = "read" in entry or "write" in entry
+    if restricted:
+        result["pathsRestricted"] = True
+    for field in ("read", "write"):
+        result[field] = list(entry.get(field, ["**"] if trusted and not restricted else []))
+    result["deny"] = list(entry.get("deny", []))
     return result
 
 
@@ -281,26 +338,18 @@ def enforce(cfg: dict, task: dict, engine: str, *, once=False, allow_tests=False
     for path in (*read_paths, *write_paths):
         if _matches(path, deny):
             raise ValueError("path denied")
-    if not once:
-        if cfg.get("share") is not True or cfg.get("quota") is not True:
-            raise ValueError("missing share or quota grant")
+    # Trusted grants are already enabled by default, so false is an explicit veto.
+    temporary = once and cfg.get("authorization", "strict") == "strict"
+    if not temporary and (cfg.get("share") is not True or cfg.get("quota") is not True):
+        raise ValueError("missing share or quota grant")
+    if not temporary or cfg.get("pathsRestricted") or read_allow or write_allow:
         for path in read_paths:
             if not (_matches(path, read_allow) or _matches(path, write_allow)):
                 raise ValueError("read path not allowed")
         for path in write_paths:
             if not _matches(path, write_allow):
                 raise ValueError("write path not allowed")
-        if engine == "worktree" and cfg.get("worktree") is not True:
-            raise ValueError("missing worktree grant")
-        if allow_tests and cfg.get("tests") is not True:
-            raise ValueError("missing tests grant")
-        return None
-    if read_allow or write_allow:
-        for path in read_paths:
-            if not (_matches(path, read_allow) or _matches(path, write_allow)):
-                raise ValueError("read path not allowed")
-    if read_allow or write_allow:
-        for path in write_paths:
-            if not _matches(path, write_allow):
-                raise ValueError("write path not allowed")
-    return None
+    if not temporary and engine == "worktree" and cfg.get("worktree") is not True:
+        raise ValueError("missing worktree grant")
+    if not temporary and allow_tests and cfg.get("tests") is not True:
+        raise ValueError("missing tests grant")

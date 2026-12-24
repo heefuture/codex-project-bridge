@@ -48,6 +48,8 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.report(), dict(
             batch=self.batch, planned_cb=2, planned_codex=1, started=2, completed=1, revision=1,
             failed=1, accepted=1, rejected=1, fallback=1, cb_checks=6, cb_tests=4, cb_suites=0, codex_tests=5,
+            partial=0, recovered=0, elapsed_ms=0, stdout_bytes=0, first_ms=0, first_samples=0,
+            soft_extensions=0, output_tokens=0, failures={'unclassified':1},
             reasons={'small': 1, 'technical': 1}))
 
     def test_isolation_and_minimal_data(self):

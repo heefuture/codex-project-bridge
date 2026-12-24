@@ -12,9 +12,12 @@ import uuid
 ID = re.compile(r'[A-Za-z0-9_-]{1,48}')
 REASONS = ('small', 'sensitive', 'policy', 'quota', 'technical', 'failed', 'uncertain',
            'analysis', 'review', 'user')
-TASKS = ('planned_cb', 'planned_codex', 'accepted', 'rejected', 'fallback')
+TASKS = ('planned_cb', 'planned_codex', 'accepted', 'partial', 'recovered', 'rejected', 'fallback')
+FAILURES = ('', 'idle_timeout', 'hard_timeout', 'output_limit', 'screening', 'missing_tools',
+            'invalid_reply', 'cli_exit', 'launch', 'review')
 CALLS = ('started', 'revision', 'completed', 'failed')
-TOTALS = ('cb_checks', 'cb_tests', 'cb_suites', 'codex_tests')
+TOTALS = ('cb_checks', 'cb_tests', 'cb_suites', 'codex_tests', 'elapsed_ms', 'stdout_bytes',
+          'first_ms', 'first_samples', 'soft_extensions', 'output_tokens')
 EVENTS = TASKS + CALLS + TOTALS
 
 
@@ -28,6 +31,8 @@ def _validate(event, reason, count):
     if type(event) is not str or event not in EVENTS:
         raise ValueError('Invalid event.')
     allowed = REASONS if event in ('planned_codex', 'fallback') else ('',)
+    if event == 'failed':
+        allowed = FAILURES
     if type(reason) is not str or reason not in allowed:
         raise ValueError('Invalid reason for this event.')
     if type(count) is not int or not (0 <= count <= 2**63 - 1) or (count and event not in TOTALS):
@@ -111,7 +116,7 @@ def require_plan(folder: Path, batch: str, task: str, revision: int):
     events = Counter(row['event'] for row in _rows(folder, batch) if row['task'] == target)
     if not events['planned_cb'] or events['planned_codex']:
         raise ValueError('Expected a CodeBuddy plan for this batch and task before run.')
-    if (any(events[k] for k in ('failed','accepted','rejected','fallback'))
+    if (any(events[k] for k in ('failed','accepted','partial','recovered','rejected','fallback'))
             or events['completed'] != revision or events['started'] > revision):
         raise ValueError('Task closed or attempt unresolved. Do not resend.')
 
@@ -119,12 +124,15 @@ def require_plan(folder: Path, batch: str, task: str, revision: int):
 def summary(folder: Path, batch: str) -> dict:
     """Count distinct tasks per disposition, all call events and reported checks/tests."""
     result = dict.fromkeys(EVENTS, 0)
-    result.update(batch=batch, reasons={})
+    result.update(batch=batch, reasons={}, failures={})
     tasks = set()
     reasons = set()
     for row in _rows(folder, batch):
         event, task = row['event'], row['task']
-        if row['reason']:
+        if event == 'failed':
+            key = row['reason'] or 'unclassified'
+            result['failures'][key] = result['failures'].get(key, 0) + 1
+        elif row['reason']:
             reasons.add((event, task, row['reason']))
         if event in TASKS:
             if (event, task) in tasks:
