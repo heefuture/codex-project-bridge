@@ -1,4 +1,4 @@
-# Codex Project Bridge 3.1
+# Codex Project Bridge 3.2
 
 简体中文 · [English](README.en.md)
 
@@ -24,17 +24,17 @@ flowchart TD
     E --> F{"适合委派且外发和额度均已授权？"}
     F -->|否| G["Codex 处理并记录原因"]
     F -->|是| H["prepare 离线预览，核对全文和范围"]
-    H --> I["run 流式调用 CLI，默认 candidate，可选 worktree"]
+    H --> I["run 流式调用 CLI，按计划使用 direct、candidate 或 worktree"]
     I -->|失败或结果未知| K["停止外发，不自动重试"]
     K -->|符合条件的候选| O["recover 离线提取完整文件，审查并 check"]
     O --> P["本地核验后只记 partial 或 rejected"]
     P --> J
     K -->|本地接手| Q["记录 fallback"]
     Q --> G
-    I -->|返回候选| L["Codex 审核差异并执行 check"]
+    I -->|返回变更| L["Codex 审核差异并执行 check"]
     L -->|获准返工| M["revise 生成新预览，核对后续改"]
     M --> I
-    L -->|审核结束| N["按块合入并验证，finish 记录结果"]
+    L -->|审核结束| N["按需合入并验证，finish 记录结果"]
     G --> J["summary 汇总批次，单列未完成和部分采纳"]
     N --> J
 ```
@@ -109,7 +109,13 @@ python3 -I -B -X utf8 "$HOME/.agents/skills/codebuddy-delegate/scripts/delegate.
 
 ### 选择执行方式
 
-只有调度器的 `run` 会启动 CodeBuddy CLI。每轮由 Codex 核对离线预览、外发范围和额度权限。已授权的常规工作无需重复询问。当前用户限制、项目保密要求及专项审批仍有效。两种方式都由 Codex 审核并合入，调度器不写回原项目。
+**直接编码**　在可信仓库里说「这次直接编码」即可临时使用。要设为本机默认，在 Bridge 仓库运行 Windows 命令 `python -I install.py --upgrade --mode direct`，macOS 使用 `python3 -I install.py --upgrade --mode direct`。改回 `--mode economy` 可恢复候选方式。授权独立保留。
+
+简单任务由 Codex 通过标准输入传目标、文件范围和验收条件。复杂任务先交接方案，CodeBuddy 读完指定文档后在原项目修改，按需运行指定检查。Codex 核对实际差异和新增文件，返工续用原会话。无需再复制代码。
+
+直接写入要求项目为 trusted、允许工具、无路径限制、有 Git 提交且目标干净。已有改动时可先采用候选方式。原项目启动的 CLI 可能加载项目上下文，宿主机测试会执行代码。中断或拒绝采纳不会自动撤销，请先核对实际文件。
+
+只有调度器的 `run` 会启动 CodeBuddy CLI。每轮由 Codex 核对离线预览、外发范围和额度权限。已授权的常规工作无需重复询问。当前用户限制、项目保密要求及专项审批仍有效。Codex 负责审核与验收。direct 直接写原项目，其他方式由 Codex 选择合入。
 
 - **默认 `candidate`** 适合日常改代码。真实 CLI 已验证能返回候选文件。此模式禁用工具，只用私有临时目录保存请求和差异，无需额外的 Git 工作树。
 - **可选 `worktree`** 将所选快照放入项目外的临时 Git 工作树，不带原仓库历史。Bridge MCP 仅提供选定文件的读取、检索和指定文件的写入。适合让 CodeBuddy 自主查阅和反复修改。CLI 和模型都需支持 MCP。只返回模拟调用文字会被拒绝，当前仅通过离线联调。`--checks` 额外提供 `verify`，最后写入后须通过有效检查。Python 编译、JSON 解析和固定文本断言只能验证各自覆盖的内容。
@@ -121,7 +127,7 @@ CLI 需支持 `--output-format stream-json --include-partial-messages --verbose`
 
 一次需求使用一个 `batch`，每个独立任务一个 `id`。`plan` 记录分工。拒绝、超时或结果未知时停止该任务，不自动重发。用 `fallback` 记录本地接手原因，其余独立任务可继续。
 
-若 3.1 的 `candidate` 因超时、回包格式或内容筛查失败，可将上面 `delegate.py` 命令中的 `status --project …` 换成 `recover --rundir "<runDir>"`，填入 `prepare` 返回的原运行目录。它离线核对原始快照和输出摘要，只尝试提取通过检查的完整文件变更。没有可用结果就留在本地处理。恢复不会调用模型、补写截断内容或修改原项目。审查候选全文与差异，运行 `check` 后再手动合入、测试。
+若本版的 `candidate` 因超时、回包格式或内容筛查失败，可将上面 `delegate.py` 命令中的 `status --project …` 换成 `recover --rundir "<runDir>"`，填入 `prepare` 返回的原运行目录。它离线核对原始快照和输出摘要，只尝试提取通过检查的完整文件变更。没有可用结果就留在本地处理。恢复不会调用模型、补写截断内容或修改原项目。审查候选全文与差异，运行 `check` 后再手动合入、测试。
 
 ### 查看结果与留存
 
@@ -161,7 +167,7 @@ python3 -I -B -X utf8 "$HOME/.agents/skills/project-bootstrap/scripts/discover.p
 
 若旧版仓库仍使用旧地址，在其目录内执行 `git remote set-url origin https://github.com/heefuture/codex-project-bridge.git`。核对分支和工作区后用 `git pull --ff-only` 更新。Windows 执行 `python -I install.py --upgrade`，macOS 执行 `python3 -I install.py --upgrade`。
 
-升级识别早期 Windows 版、`64d099f`、`fed41f7` 和 3.0 受管文件指纹，支持已知旧版智能模式及节省额度指引。手写冲突、混合版本、未知文件指纹或受管路径包含链接时会停止。重复安装同版不会重复追加指引。
+升级识别早期 Windows 版、`64d099f`、`fed41f7` 、3.0 和 3.1 受管文件指纹，支持已知旧版智能模式及节省额度指引。手写冲突、混合版本、未知文件指纹或受管路径包含链接时会停止。重复安装同版不会重复追加指引。
 
 升级默认保留已有配置。配置版本仍为整数 `3`，旧配置不必迁移。升级或重装时若配置丢失，按 `strict` 恢复。要为未单独配置的项目开启信任，可执行 `python -I install.py --upgrade --authorization trusted`。撤销全局信任用 `python -I install.py --upgrade --authorization strict`。macOS 使用 `python3`。两者均保留现有项目项，切换后请在目标项目用 `status` 核对。
 

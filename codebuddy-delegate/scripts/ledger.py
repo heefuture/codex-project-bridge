@@ -33,6 +33,8 @@ def _validate(event, reason, count):
     allowed = REASONS if event in ('planned_codex', 'fallback') else ('',)
     if event == 'failed':
         allowed = FAILURES
+    elif event == 'planned_cb':
+        allowed = ('','direct','candidate')
     if type(reason) is not str or reason not in allowed:
         raise ValueError('Invalid reason for this event.')
     if type(count) is not int or not (0 <= count <= 2**63 - 1) or (count and event not in TOTALS):
@@ -110,6 +112,15 @@ def _rows(folder, batch):
         yield _read(path)
 
 
+def planned_engine(folder, batch, task):
+    target = _key(task)
+    engines = {row['reason'] for row in _rows(folder, batch)
+               if row['task'] == target and row['event'] == 'planned_cb' and row['reason']}
+    if len(engines) > 1:
+        raise ValueError('Conflicting execution plans.')
+    return next(iter(engines), None)
+
+
 def require_plan(folder: Path, batch: str, task: str, revision: int):
     """A preview or a local-only plan must never be counted as a delegation."""
     target = _key(task)
@@ -132,7 +143,7 @@ def summary(folder: Path, batch: str) -> dict:
         if event == 'failed':
             key = row['reason'] or 'unclassified'
             result['failures'][key] = result['failures'].get(key, 0) + 1
-        elif row['reason']:
+        elif row['reason'] and event != 'planned_cb':
             reasons.add((event, task, row['reason']))
         if event in TASKS:
             if (event, task) in tasks:

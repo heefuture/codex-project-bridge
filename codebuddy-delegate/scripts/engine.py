@@ -1,4 +1,5 @@
 import json
+import hashlib
 import os
 import re
 import stat
@@ -237,6 +238,9 @@ class Engine:
         self.writable = frozenset(writable)
         self.checks = checks
         self.proof = proof
+        self.expected = None
+        self.pending_docs = set()
+        self.test_files = []
 
     @classmethod
     def from_control_file(cls, control_path):
@@ -299,6 +303,9 @@ class Engine:
         engine.assertions = obj.get('assertions', [])
         engine.suite = obj.get('suite')
         engine.runtime = obj.get('runtime')
+        engine.expected = obj.get('expected')
+        engine.pending_docs = set(obj.get('docs', []))
+        engine.test_files = obj.get('testFiles', [])
         return engine
 
     def _target_path(self, rel):
@@ -348,6 +355,14 @@ class Engine:
         return st
 
     def _read_allowed_file(self, rel):
+        data = self._read_bytes(rel)
+        if self.expected is not None:
+            actual = hashlib.sha256(data).hexdigest() if data is not None else None
+            if actual != self.expected[rel]:
+                raise ToolError('File changed outside this session. Stop and report.')
+        return data
+
+    def _read_bytes(self, rel):
         if rel not in self.allowed:
             raise ToolError('Path is not allowed.')
         path = self._target_path(rel)
@@ -422,7 +437,7 @@ class Engine:
         finally:
             os.close(fd)
 
-    def _append_proof(self, tool, ok, count):
+    def _append_proof(self, tool, ok, count, **details):
         if _is_within(self.proof, self.work_root):
             raise ToolError('Could not record proof.')
         try:
@@ -434,7 +449,7 @@ class Engine:
         if st is not None:
             if _is_link_like(self.proof, st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise ToolError('Could not record proof.')
-        record = {'tool': tool, 'ok': bool(ok), 'count': int(count)}
+        record = {'tool': tool, 'ok': bool(ok), 'count': int(count), **details}
         line = json.dumps(record, ensure_ascii=True, separators=(',', ':')).encode('ascii') + _LF_BYTES
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
         if hasattr(os, 'O_BINARY'):
@@ -500,7 +515,7 @@ class Engine:
         if self.checks:
             tools.append({
                 'name': 'verify',
-                'description': 'Check Python/JSON syntax, declared text assertions and any pre-approved container suite.',
+                'description': 'Check Python/JSON syntax, declared assertions and pre-approved test files or container suite.',
                 'inputSchema': {
                     'type': 'object',
                     'properties': {},
@@ -517,6 +532,9 @@ class Engine:
         data = self._read_allowed_file(rel)
         if data is None:
             raise ToolError('File is not available.')
+        if rel in self.pending_docs:
+            self._append_proof('read_file', True, 0, path=rel)
+            self.pending_docs.remove(rel)
         return _decode_text(data)
 
     def tool_search(self, arguments):
@@ -558,6 +576,8 @@ class Engine:
         return output
 
     def tool_write_file(self, arguments):
+        if self.pending_docs:
+            raise ToolError('Read all listed plan documents before editing.')
         _require_exact_keys(arguments, {'path', 'content'})
         rel = arguments['path']
         content = arguments['content']
@@ -591,8 +611,27 @@ class Engine:
         path = self._target_path(rel)
         self._ensure_parents(rel, create=True)
         self._stat_regular(path)
-        self._write_bytes(path, data)
-        self._append_proof('write_file', True, 0)
+        if self.expected is None:
+            self._write_bytes(path, data)
+            self._append_proof('write_file', True, 0)
+        else:
+            # Direct edits replace the original only after scope and content checks.
+            import screening
+            screening.screen(final_text)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                temp = Path(tmp.name)
+            try:
+                temp.write_bytes(data)
+                self._read_allowed_file(rel)
+                if original is None:
+                    os.link(temp, path)
+                else:
+                    temp.chmod(stat.S_IMODE(path.stat().st_mode))
+                    os.replace(temp, path)
+            finally:
+                temp.unlink(missing_ok=True)
+            self.expected[rel] = hashlib.sha256(data).hexdigest()
+            self._append_proof('write_file', True, 0, path=rel, digest=self.expected[rel])
         return f'Wrote {rel} ({len(data)} bytes).'
 
     def _check_python(self, rel, text, errors):
@@ -656,6 +695,43 @@ class Engine:
             count += 1
             if data is None or case['contains'].replace(_CRLF, _LF) not in _decode_text(data).replace(_CRLF, _LF):
                 _add_error(errors, rel, 1, 'Expected text missing: ' + case['contains'])
+        if not errors and self.test_files:
+            # Only the named, pre-reviewed test entry points. No shell or model-supplied args.
+            for name in self.test_files:
+                if self.expected is None or name in self.writable or self._read_allowed_file(name) is None:
+                    raise ToolError('Invalid direct test scope.')
+                for rel in self.allowed_order:
+                    self._read_allowed_file(rel)
+                file = str(self._target_path(name))
+                if name.endswith('.py'):
+                    # Discovery imports sibling packages even with an exact filename pattern.
+                    runner = ("import os,sys,unittest,importlib.util as u;"
+                              "path=sys.argv[1];sys.path.extend([os.path.dirname(path),os.getcwd()]);"
+                              "spec=u.spec_from_file_location('_bridge_test',path);"
+                              "module=u.module_from_spec(spec);sys.modules[spec.name]=module;"
+                              "spec.loader.exec_module(module);"
+                              "suite=unittest.defaultTestLoader.loadTestsFromModule(module);"
+                              "r=unittest.TextTestRunner().run(suite);"
+                              "sys.exit(0 if r.testsRun and r.wasSuccessful() else 1)")
+                    command = [sys.executable, '-I', '-B', '-X', 'utf8', '-c', runner, file]
+                else:
+                    import shutil
+                    node = next((shutil.which(str(Path(p) / 'node')) for p in os.get_exec_path()
+                                 if Path(p).is_absolute() and shutil.which(str(Path(p) / 'node'))), None)
+                    if not node or not Path(node).is_absolute():
+                        raise ToolError('Node unavailable.')
+                    command = [node,'--test',file]
+                env = {k:v for k,v in os.environ.items() if k.upper() in
+                       {'PATH','SYSTEMROOT','TEMP','TMP','TMPDIR','LANG','LC_ALL'}}
+                count += 1
+                try:
+                    result = subprocess.run(command, cwd=self.work_root, env=env, timeout=60,
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL)
+                    if result.returncode:
+                        _add_error(errors, name, 1, 'Test command failed.')
+                except (OSError,subprocess.TimeoutExpired):
+                    _add_error(errors, name, 1, 'Test command unavailable or timed out.')
         if not errors and self.suite:
             files = {rel: self._read_allowed_file(rel) for rel in self.allowed_order}
             count += 1
@@ -794,6 +870,7 @@ def _decode_text(data):
 
 
 def main(argv=None):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     args = sys.argv if argv is None else argv
     if len(args) != 2:
         sys.stderr.write('usage error\n')

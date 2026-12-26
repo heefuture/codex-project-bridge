@@ -32,7 +32,7 @@ class CliModesTest(unittest.TestCase):
             after = [status(project) for project in projects]
             for mode, statuses, share_quota in (("trusted", before, True), ("strict", after, False)):
                 for item in statuses:
-                    self.assertEqual(item["release"], "3.1")
+                    self.assertEqual(item["release"], "3.2")
                     self.assertEqual(item["settings"]["authorization"], mode)
                     self.assertIs(item["settings"]["share"], share_quota)
                     self.assertIs(item["settings"]["quota"], share_quota)

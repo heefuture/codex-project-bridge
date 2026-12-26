@@ -15,21 +15,24 @@ LEGACY_DELEGATE = ('SKILL.md', 'agents/openai.yaml', 'references/dispatch.md',
 DEFAULT_CONFIG = 'references/config.default.json'
 V3_DELEGATE = (*LEGACY_DELEGATE, 'scripts/workspace.py', 'scripts/ledger.py',
                'scripts/policy.py', 'scripts/engine.py', 'scripts/routing.py', DEFAULT_CONFIG)
+V31_DELEGATE = (*V3_DELEGATE, 'scripts/screening.py', 'scripts/runtime.py', 'scripts/recovery.py')
 SKILLS = {
-    'codebuddy-delegate': (*V3_DELEGATE, 'scripts/screening.py', 'scripts/runtime.py',
-                           'scripts/recovery.py'),
+    'codebuddy-delegate': (*V31_DELEGATE, 'scripts/baseline.py', 'scripts/handoff.py'),
     'project-bootstrap': ('SKILL.md', 'agents/openai.yaml', 'references/resolution.md',
                           'scripts/sync.py', 'scripts/discover.py'),
 }
 # Full managed trees, with CRLF normalized to LF. Never accept a mix of releases.
 PREVIOUS = {
     'codebuddy-delegate': {
+        '404bab543e1c670419cfb45ac812c5d0f24f6601298a8a90f38e01f544508f0f',  # 3.2 preview
+        '74021ba54a00260e390100835f3bc2cb6c7358ef3818de66546aa68248147003',  # 3.1
         '28897be7f481925b829b86c0759839830f2b492ac3f0867a5d1f107cf18623bc',  # Windows
         'c84c253a838ea889303e0dffd2835f7af5f1d353b88527afac8a66db616c52f1',  # 64d099f
         'bfc8befafba681c7f6d6460cb920b5350b7938119ed6bbffa4927ea8f7203df9',
         '8f61de0b9b58984c9cebea21f1426c71b964eccfea49a4f3b7f810517942d348',  # 3.0
     },
     'project-bootstrap': {
+        'bc491c81b90cf172c5b9d2f7f020eb095f124064ac03d9d74af901c8e9789d98',  # 3.1
         '20c1756059b395b983fab14c4cb3e40f6f547fd46cac3dbf1082251ea1386ff1',
         '738c7cad4bd41e88cb10a8c3bab49efac80f972c35217b9ee1451b0f56fd60f0',  # 3.0
     },
@@ -88,7 +91,8 @@ def instructions(original, upgrade):
     if len(starts) == 1:
         start = starts[0]
         # Match the longest known block first in case one guide prefixes another.
-        previous = {3: {OLD_GUIDE}, 5: {PREVIOUS_GUIDE, SAVER_GUIDE, V3_GUIDE}}
+        previous = {3: {OLD_GUIDE}, 5: {PREVIOUS_GUIDE, SAVER_GUIDE, V3_GUIDE,
+                    'feab8969571daf59b55b50a75210292091a69034c569ebbee169157231b903f8'}}
         for count in sorted({*previous, len(rule.splitlines())}, reverse=True):
             block = ''.join(lines[start:start + count]).rstrip('\r\n')
             normalized = block.replace('\r\n', '\n')
@@ -119,7 +123,7 @@ def config_bytes(raw, config, requested):
     return data
 
 
-def plan(skills, codex, upgrade, authorization=None):
+def plan(skills, codex, upgrade, authorization=None, mode=None):
     changes = {}
     fresh = not upgrade
     for name, files in SKILLS.items():
@@ -129,7 +133,7 @@ def plan(skills, codex, upgrade, authorization=None):
         if exists(target, directory=True):
             fresh = False
             present = {f for f in files if exists(target / f)}
-            older = (LEGACY_DELEGATE, V3_DELEGATE) if name == 'codebuddy-delegate' else ()
+            older = (LEGACY_DELEGATE, V3_DELEGATE, V31_DELEGATE) if name == 'codebuddy-delegate' else ()
             if present != set(files) and not any(present == set(tree) for tree in older):
                 raise SystemExit(f'Incomplete or mixed existing skill: {target}')
             local = {f: (target / f).read_bytes() for f in present}
@@ -152,11 +156,11 @@ def plan(skills, codex, upgrade, authorization=None):
     else:
         fresh = False
 
-    effective = plan_config(changes, codex / CONFIG, authorization, fresh=fresh)
+    effective = plan_config(changes, codex / CONFIG, authorization, fresh=fresh, mode=mode)
     return changes, effective
 
 
-def plan_config(changes, config, authorization, *, fresh):
+def plan_config(changes, config, authorization, *, fresh, mode=None):
     # Only load the bundled validator after checking all managed paths. Never
     # import code from an existing installation or a project on the search path.
     policy = runpy.run_path(str(ROOT / 'codebuddy-delegate/scripts/policy.py'))
@@ -173,6 +177,11 @@ def plan_config(changes, config, authorization, *, fresh):
             # Restoring missing settings must not silently grant new access.
             authorization = 'strict'
         data = config_bytes(original if original is not None else template, settings, authorization)
+        if mode is not None and settings.get('mode') != mode:
+            updated = parse_config(data, require_all=False)
+            updated['mode'] = mode
+            data = (json.dumps(updated, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+            parse_config(data, require_all=False)
     except ValueError as exc:
         raise SystemExit(f'Invalid configuration: {exc}') from exc
     if original != data:
@@ -257,11 +266,11 @@ def apply(changes):
         raise
 
 
-def install(home, codex, *, upgrade=False, authorization=None):
+def install(home, codex, *, upgrade=False, authorization=None, mode=None):
     if sys.version_info < (3, 13):
         raise SystemExit('Python 3.13+ required')
     skills = home / '.agents/skills'
-    changes, effective = plan(skills, codex, upgrade, authorization)
+    changes, effective = plan(skills, codex, upgrade, authorization, mode)
     config = codex / CONFIG
     replacing = config in changes and changes[config][0] is not None
     saved = backup(changes, skills, codex) if changes and (upgrade or replacing) else None
@@ -284,12 +293,13 @@ def install(home, codex, *, upgrade=False, authorization=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upgrade', action='store_true', help='Back up and update recognized versions.')
+    parser.add_argument('--mode', choices=('direct','economy','smart','solo'))
     parser.add_argument('--authorization', choices=('trusted', 'strict'),
                         help='Set global CodeBuddy authorization. Fresh installs default to trusted. '
                              'Upgrades preserve existing settings and project overrides.')
     args = parser.parse_args()
     try:
         install(Path.home(), Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex'),
-                upgrade=args.upgrade, authorization=args.authorization)
+                upgrade=args.upgrade, authorization=args.authorization, mode=args.mode)
     except (OSError, UnicodeError) as exc:
         raise SystemExit(str(exc)) from exc

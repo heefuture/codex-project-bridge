@@ -1,4 +1,4 @@
-# Codex Project Bridge 3.1
+# Codex Project Bridge 3.2
 
 [简体中文](README.md) · English
 
@@ -24,17 +24,17 @@ flowchart TD
     E --> F{"Eligible with sharing and quota approved?"}
     F -->|No| G["Codex handles the task and records why"]
     F -->|Yes| H["Prepare offline and review the full request"]
-    H --> I["Stream CLI output in default candidate or optional worktree mode"]
+    H --> I["Stream CLI output in direct, candidate or worktree mode"]
     I -->|Failure or unknown result| K["Stop sending requests without automatic retries"]
     K -->|Eligible candidate| O["Recover complete files offline, review and run check"]
     O --> P["Verify locally and record only partial or rejected"]
     P --> J
     K -->|Local takeover| Q["Record fallback"]
     Q --> G
-    I -->|Candidate| L["Codex reviews the diff and runs check"]
+    I -->|Changes| L["Codex reviews the diff and runs check"]
     L -->|Approved revision| M["Revise and review a fresh preview"]
     M --> I
-    L -->|Review complete| N["Integrate selected changes, verify and record finish"]
+    L -->|Review complete| N["Integrate if needed, verify and record finish"]
     G --> J["Summarize the batch and flag partial or unfinished work"]
     N --> J
 ```
@@ -109,7 +109,13 @@ Use project-relative patterns for `read`, `write` and `deny`. If you specify eit
 
 ### Choose an execution mode
 
-Only the dispatcher's `run` action starts CodeBuddy CLI. Codex checks the offline preview and permissions for sharing and quota use before each call. Routine work within existing grants needs no repeated approval. Current user restrictions, confidentiality rules and special approval requirements still apply. Codex reviews and integrates changes in both modes. The dispatcher never writes back to the source project.
+**Direct coding**. Ask Codex to use direct mode for one task or run `python -I install.py --upgrade --mode direct` from the Bridge checkout on Windows. Use `python3 -I install.py --upgrade --mode direct` on macOS. Switch back with `--mode economy`. Authorization is preserved.
+
+Codex sends small tasks through stdin. For complex work CodeBuddy reads the listed design documents before editing the original files and running selected checks. Codex reviews the actual changes and new files, then resumes the same session for corrections. Do not reapply changes.
+
+Use a trusted Git root with a commit, tools enabled, unrestricted paths and clean targets. Otherwise use candidates where permitted. The CLI may load project context. Local tests execute code on your machine. Inspect files after interruption or rejection. Changes are never automatically reverted.
+
+Only the dispatcher's `run` action starts CodeBuddy CLI. Codex checks the offline preview and permissions for sharing and quota use before each call. Routine work within existing grants needs no repeated approval. Current user restrictions, confidentiality rules and special approval requirements still apply. Codex reviews all changes. Only direct mode writes to the original project.
 
 - **Default `candidate`** suits everyday coding. A live CLI run returned candidate files with tools disabled. The dispatcher uses a private temporary directory for requests and diffs without creating a Git worktree.
 - **Optional `worktree`** supports autonomous editing. Only offline integration has passed so far. Text that imitates tool calls is rejected. This mode uses a temporary Git worktree outside the project containing only the selected snapshots, without the source repository's history. Bridge MCP exposes reads and searches within scope and writes to designated files. Both CLI and model must support MCP. With `--checks`, the final write must be followed by successful verification through `verify`. Python compilation, JSON parsing and literal assertions cover only those checks.
@@ -121,7 +127,7 @@ The CLI must support `--output-format stream-json --include-partial-messages --v
 
 Use one `batch` per request and one `id` per independent task. Record assignments with `plan`. On refusal, timeout or unknown outcome, stop the affected task without automatically resending. Record the reason for a local takeover with `fallback` and continue independent work.
 
-For eligible 3.1 `candidate` failures due to a timeout, malformed reply or screening, replace `status --project …` in the `delegate.py` command above with `recover --rundir "<runDir>"`. Use the original run directory returned by `prepare`. Recovery checks source snapshots and the saved output digest offline, then attempts to extract complete, validated file changes. It makes no model call, fills in no missing text and leaves the source project untouched. If nothing is recoverable, finish locally. Review every candidate file and the diff, then run `check` before manual integration and testing.
+For eligible current-version `candidate` failures due to a timeout, malformed reply or screening, replace `status --project …` in the `delegate.py` command above with `recover --rundir "<runDir>"`. Use the original run directory returned by `prepare`. Recovery checks source snapshots and the saved output digest offline, then attempts to extract complete, validated file changes. It makes no model call, fills in no missing text and leaves the source project untouched. If nothing is recoverable, finish locally. Review every candidate file and the diff, then run `check` before manual integration and testing.
 
 ### Results and retention
 
@@ -161,7 +167,7 @@ Check `warnings` first, read the applicable sources listed in `read`, then resol
 
 If your clone still uses the old URL, run `git remote set-url origin https://github.com/heefuture/codex-project-bridge.git` in that clone. Check the branch and working tree, then run `git pull --ff-only`. Use `python -I install.py --upgrade` on Windows or `python3 -I install.py --upgrade` on macOS.
 
-The installer recognizes the early Windows release, `64d099f`, `fed41f7` and 3.0 managed files, including known smart and economy instruction variants. It stops on conflicting customizations, mixed versions, unknown fingerprints or linked managed paths. Reinstallation avoids duplicate instructions.
+The installer recognizes the early Windows release, `64d099f`, `fed41f7`, 3.0 and 3.1 managed files, including known smart and economy instruction variants. It stops on conflicting customizations, mixed versions, unknown fingerprints or linked managed paths. Reinstallation avoids duplicate instructions.
 
 Upgrades preserve existing settings by default. The schema version remains the integer `3`. Legacy configurations need no migration. Upgrades and reinstalls restore missing settings as `strict`. To trust projects without individual settings, use `python -I install.py --upgrade --authorization trusted`. Revoke global trust with `python -I install.py --upgrade --authorization strict`. Use `python3` on macOS. Both commands preserve project entries. Check `status` in your target project afterward.
 

@@ -1,6 +1,6 @@
 """Routing policy for Codex/CodeBuddy delegation."""
 
-_MODES = ("economy", "smart", "solo")
+_MODES = ("direct", "economy", "smart", "solo")
 _HARD_KINDS = ("analysis", "review", "sensitive")
 _OTHER_KINDS = ("implementation", "refactor", "fix", "tests", "docs", "small")
 _KINDS = _HARD_KINDS + _OTHER_KINDS

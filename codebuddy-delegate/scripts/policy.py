@@ -21,7 +21,7 @@ _TOP_LEVEL_FIELDS = frozenset((*_GLOBAL_FIELDS, "authorization", "projects"))
 _PROJECT_FIELDS = frozenset(
     (*_PROJECT_SWITCH_FIELDS, *_PROJECT_BOOL_FIELDS, *_PROJECT_LIST_FIELDS, "authorization")
 )
-_MODES = frozenset(("economy", "smart", "solo"))
+_MODES = frozenset(("direct", "economy", "smart", "solo"))
 _DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "references" / "config.default.json"
 
 
@@ -326,8 +326,11 @@ def settings(project: Path) -> dict:
 def enforce(cfg: dict, task: dict, engine: str, *, once=False, allow_tests=False) -> None:
     if not isinstance(cfg, dict) or not isinstance(task, dict):
         raise ValueError("invalid policy request")
-    if engine not in ("candidate", "worktree"):
+    if engine not in ("direct", "candidate", "worktree"):
         raise ValueError("invalid engine")
+    if engine == "direct" and (cfg.get("authorization") != "trusted" or cfg.get("pathsRestricted")
+                               or cfg.get("deny") or not cfg.get("worktree")):
+        raise ValueError("Direct mode requires a trusted unrestricted project. Use candidate.")
     if cfg.get("mode") == "solo":
         raise ValueError("solo mode cannot be delegated")
     read_paths = _task_paths(task, "read")

@@ -23,6 +23,8 @@ import routing
 import engine as bridge_tools
 import policy
 import workspace
+import baseline
+import handoff
 import runtime as progress
 import recovery
 import screening
@@ -183,7 +185,7 @@ def plan(args):
     folder = project_data(root)
     cfg = policy.settings(root)
     if args.action == 'status':
-        return dict(version=3, release='3.1', projectKey=policy.key(root), settings=cfg)
+        return dict(version=3, release='3.2', projectKey=policy.key(root), settings=cfg)
     identifiers(args.batch, args.id or 'summary')
     if args.action == 'summary':
         return ledger.summary(folder, args.batch)
@@ -193,11 +195,14 @@ def plan(args):
         ledger.record(folder, args.batch, args.id, 'fallback', reason=args.reason)
         return dict(owner='codex', reason=args.reason)
     mode, owner, reason = routing.choose(cfg['mode'], getattr(args, 'mode', None), args.kind, args.reason)
+    direct = mode == 'direct' and cfg['authorization'] == 'trusted' and not (
+        cfg.get('pathsRestricted') or cfg['deny'] or not cfg['worktree'])
     if reason:
         ledger.record(folder, args.batch, args.id, 'planned_codex', reason=reason)
     else:
-        ledger.record(folder, args.batch, args.id, 'planned_cb')
-    return dict(mode=mode, owner=owner, authorization=cfg['authorization'], reason=reason,
+        ledger.record(folder, args.batch, args.id, 'planned_cb', reason='direct' if direct else 'candidate')
+    return dict(mode=mode, owner=owner, engine=('direct' if direct else 'candidate') if not reason else None,
+                authorization=cfg['authorization'], reason=reason,
                 grantCheck=('standing' if cfg['share'] and cfg['quota'] and cfg['write']
                             else 'scope required') if not reason else None)
 
@@ -206,7 +211,10 @@ def prepare(args):
     root = local(args.project)
     require(root.is_dir(), 'Project directory missing.')
     task = json.loads(read(local(args.task), 24000).lstrip('\ufeff'))
-    require(isinstance(task, dict) and set(task) - {'assertions','suite'} == {'goal', 'constraints', 'acceptance', 'write', 'read'},
+    cfg = policy.settings(root)
+    planned = ledger.planned_engine(project_data(root),args.batch,args.id) if args.batch and args.id else None
+    engine = args.engine or planned or ('direct' if cfg['mode'] == 'direct' else 'candidate')
+    require(isinstance(task, dict) and set(task) - {'assertions','suite','docs','testFiles'} == {'goal', 'constraints', 'acceptance', 'write', 'read'},
             'Task requires goal, constraints, acceptance, write and read.')
     for key in ('goal', 'constraints', 'acceptance'):
         require(screen(task[key]).strip(), 'Empty task field.')
@@ -214,8 +222,15 @@ def prepare(args):
     require(isinstance(write, list) and write and isinstance(context, list)
             and len(write + context) <= 40, 'Specify 1 to 40 files, including write targets.')
     paths = write + context
+    if 'testFiles' in task:
+        tests = task['testFiles']
+        require(engine == 'direct' and args.checks and 'suite' not in task and
+                isinstance(tests,list) and 0 < len(tests) <= 10 and
+                all(isinstance(t,str) and t in context and
+                    re.fullmatch(r'[\w./ -]+\.(py|js|cjs|mjs)', t) for t in tests),
+                'Specify trusted existing test files in read and enable direct checks.')
     if 'assertions' in task or 'suite' in task:
-        require(args.checks and args.engine == 'worktree', 'Explicit worktree --checks required.')
+        require(args.checks and engine in ('direct','worktree'), 'Tool checks required.')
     assertions = task.get('assertions', [])
     require(isinstance(assertions,list) and len(assertions) <= 50, 'Invalid acceptance tests.')
     for test in assertions:
@@ -233,14 +248,18 @@ def prepare(args):
     temp = local(args.task).parent
     require(not any(root.samefile(p) for p in [temp, *temp.parents]),
             'Place Task in a temporary directory outside Project.')
-    cfg = policy.settings(root)
     require(cfg['mode'] != 'solo', 'Codex only. No delegation.')
-    engine = args.engine
-    require(not args.checks or engine == 'worktree', 'Checks require worktree.')
+    require(not args.checks or engine in ('direct','worktree'), 'Checks require a tool engine.')
     state = dict(project=str(root), task=task, base=base, current=base, round=0, session=None,
                  batch=args.batch or uuid.uuid4().hex, id=args.id or uuid.uuid4().hex,
                  engine=engine, checks=args.checks)
     identifiers(state['batch'], state['id'])
+    if engine == 'direct':
+        policy.enforce(cfg, task, engine, allow_tests=args.checks)
+        handoff.build(task, '', args.checks)
+        state['git'] = baseline.begin(root, write)
+    else:
+        require('docs' not in task, 'Use read for candidate context.')
     run = temp / ('cb-task-' + uuid.uuid4().hex)
     run.mkdir(mode=0o700)
     (run / 'cli').mkdir()
@@ -248,6 +267,13 @@ def prepare(args):
 
 
 def request(state):
+    if state['engine'] == 'direct':
+        prompt = handoff.build(state['task'], state.get('feedback',''), state['checks'])
+        for key in ('assertions','testFiles','suite'):
+            if key in state['task']:
+                prompt += '\n' + key + ': ' + json.dumps(state['task'][key], ensure_ascii=False)
+        require(len(encode(state['current'])) <= LIMIT, 'Split the direct task.')
+        return screen(prompt).encode()
     data = dict(task=state['task'], files=state['current'], feedback=state.get('feedback', ''),
                 checks=state['checks'])
     for key in ('goal','constraints','acceptance'):
@@ -275,6 +301,8 @@ def preview(run, state):
 def approval(state, payload):
     # Bind preview to local scope, including session, without sharing local paths.
     scope = [state[k] for k in ('project','batch','id','engine','checks','round','session')]
+    if state['engine'] == 'direct':
+        scope.extend([state['current'], state['base'], state['task'], state['git']])
     return digest(encode(scope) + b'\0' + payload)
 
 
@@ -299,12 +327,16 @@ def posix_launcher(env):
 
 
 def configure_tools(run, state, runtime):
-    work = workspace.create(run, state['current'])
+    direct = state['engine'] == 'direct'
+    work = local(state['project']) if direct else workspace.create(run, state['current'])
+    expected = {k:digest(v.encode()) if v is not None else None for k,v in state['current'].items()}
     suffix = str(state['round'])
     ctl = run / ('control-' + suffix + '.json')
     proof = run / ('proof-' + suffix + '.jsonl')
     store(ctl, encode(dict(work=str(work), files=list(state['current']), write=state['task']['write'],
                            checks=state['checks'], proof=str(proof), suite=state['task'].get('suite'),
+                           expected=expected if direct else None, docs=state['task'].get('docs',[]),
+                           testFiles=state['task'].get('testFiles',[]),
                            assertions=state['task'].get('assertions', []), runtime=runtime)))
     script = Path(__file__).resolve().with_name('engine.py')
     server = dict(command=sys.executable, args=['-I','-B','-X','utf8',str(script),str(ctl)])
@@ -333,18 +365,21 @@ def invoke_cli(run, state, payload, timeout, runtime):
            {'CODEBUDDY_IS_SANDBOX', 'OLDPWD', 'PWD', 'INIT_CWD', 'GIT_DIR', 'GIT_WORK_TREE',
             'NODE_OPTIONS', 'NODE_PATH'} and not k.upper().startswith('CODEX_')}
     shim, options = launcher(env)
-    autonomous = state.get('engine') == 'worktree'
+    autonomous = state.get('engine') in ('direct','worktree')
     args = [str(shim), '-p', '--output-format', 'stream-json', '--verbose',
             '--include-partial-messages', '--tools', '', '--strict-mcp-config',
             '--setting-sources', 'user', '--permission-mode', 'default',
             '--max-turns', '16' if autonomous else '2']
     if autonomous:
+        env['CODEBUDDY_DEFER_TOOL_LOADING'] = 'false'
         args += configure_tools(run, state, runtime)
     if state['round']:
         require(SESSION.fullmatch(state['session'] or ''), 'No valid session. Cannot resume.')
         args += ['--resume', state['session']]
     cwd = local(run / 'cli')
     require(cwd.is_dir() and not list(cwd.iterdir()), 'Expected an empty CLI directory.')
+    if state.get('engine') == 'direct':
+        cwd = local(state['project'])
     suffix = str(state['round'])
     out = local(run / ('result-' + suffix + '.jsonl'))
     err = local(run / ('stderr-' + suffix + '.txt'))
@@ -407,7 +442,7 @@ def final_answer(raw, state):
 
 def decode(raw, state, run=None):
     sid, answer = final_answer(raw, state)
-    if state.get('engine') == 'worktree':
+    if state.get('engine') in ('direct','worktree'):
         return collect_work(run, state, sid, answer)
     apply_packet(state, sid, recovery.candidate_packet(answer))
 
@@ -488,14 +523,29 @@ def collect_work(run, state, sid, answer):
     suffix = str(state['round'])
     config = json.loads(read(run / ('control-' + suffix + '.json')))
     work = local(config['work'])
-    require(run in work.parents, 'Worktree must be inside the private run directory.')
-    changes = workspace.collect(work, state['current'], state['task']['write'])
+    direct = state['engine'] == 'direct'
+    if direct:
+        require(work == local(state['project']), 'Wrong project.')
+        changes = snapshot(work, state['current'])
+    else:
+        require(run in work.parents, 'Worktree must be inside the private run directory.')
+        changes = workspace.collect(work, state['current'], state['task']['write'])
     evidence = run / ('proof-' + suffix + '.jsonl')
     require(evidence.is_file(), 'No bridge tool evidence. Check CLI and model MCP support. No automatic retry.')
     logs = read(evidence).splitlines()
     proof = [json.loads(line) for line in logs]
     writes = [i for i, item in enumerate(proof) if item['tool'] == 'write_file' and item['ok']]
     require(writes and changes != state['current'], 'No verified worktree edit.')
+    if direct:
+        expected = dict(config['expected'])
+        for i in writes:
+            entry = proof[i]
+            require(entry['path'] in state['task']['write'], 'Unexpected write.')
+            expected[entry['path']] = entry['digest']
+        require(all(expected[k] == (digest(v.encode()) if v is not None else None)
+                    for k,v in changes.items()), 'Concurrent edit detected. Inspect project.')
+        require(set(state['task'].get('docs',[])) <= {e.get('path') for e in proof[:writes[0]]
+                if e['tool'] == 'read_file' and e['ok']}, 'Missing handoff evidence.')
     for name, text in changes.items():
         if text is not None:
             screen(text)
@@ -509,16 +559,20 @@ def collect_work(run, state, sid, answer):
     tests = len(state['task'].get('assertions', []))
     if tests:
         event(state, 'cb_tests', count=tests)
-    if 'suite' in state['task']:
-        event(state, 'cb_suites', count=1)
+    if 'suite' in state['task'] or state['task'].get('testFiles'):
+        event(state, 'cb_suites', count=len(state['task'].get('testFiles', [])) or 1)
     state.update(current=changes, session=sid, summary=screen(answer)[:400], status='ready', checksPassed=count)
 
 
 def verify(run, state):
     root = local(state['project'])
     require(root.is_dir() and root not in run.parents and root != run, 'Invalid source directory.')
+    direct = state.get('engine') == 'direct'
+    if direct:
+        require(baseline.capture(root, state['task']['write']) == state['git'],
+                'Git baseline changed. Inspect before continuing.')
     require(set(state['current']) == set(state['base'])
-            and snapshot(root, state['base']) == state['base'],
+            and snapshot(root, state['base']) == (state['current'] if direct else state['base']),
             'Source has changed. Preserve current edits and reconcile locally.')
     if state.get('status') == 'ready':
         for name, text in state['current'].items():
@@ -553,10 +607,10 @@ def review(run, state, create=False):
     verify(run, state)
     require(read(patch, 4 * LIMIT) == ''.join(patches), 'Review diff changed.')
     return dict(status='review', revision=state['round'], changed=changed, candidate=str(folder),
-                diff=str(patch), untrustedSummary=state['summary'], projectWritten=False,
+                diff=str(patch), untrustedSummary=state['summary'], projectWritten=state['engine']=='direct',
                 recovered=state.get('recovered',False), omitted=state.get('omitted',0),
                 metrics=state.get('metrics',{}),
-                testsRun=bool(state['task'].get('assertions') or state['task'].get('suite')),
+                testsRun=bool(state['task'].get('assertions') or state['task'].get('suite') or state['task'].get('testFiles')),
                 suite=state['task'].get('suite',{}).get('runner'),
                 checksPassed=state.get('checksPassed', 0), engine=state['engine'], id=state['id'], batch=state['batch'])
 
@@ -576,6 +630,8 @@ def execute(args):
     if args.action == 'recover':
         return recover(run, state)
     if args.action == 'finish':
+        if state['engine'] == 'direct' and args.outcome == 'accepted':
+            review(run, state)
         require(state['status'] == 'ready' and args.outcome, 'Expected a reviewed task and --outcome.')
         require(0 <= args.tests <= 100000, 'Invalid local test count.')
         if args.outcome in ('accepted', 'partial'):
@@ -614,6 +670,9 @@ def execute(args):
     if 'suite' in state['task']:
         require(args.once, 'Container suites require one-time approval of the image and test scope.')
     policy.enforce(cfg, state['task'], state['engine'], once=args.once, allow_tests=state['checks'])
+    if state['engine'] == 'direct':
+        require(ledger.planned_engine(project_data(state['project']),state['batch'],state['id']) == 'direct',
+                'Direct writes require a direct plan.')
     ledger.require_plan(project_data(state['project']), state['batch'], state['id'], state['round'])
     store(run / ('attempt-%s.lock' % state['round']), b'consumed')
     try:
@@ -628,11 +687,16 @@ def execute(args):
     save(run, state)
     stage = 'launch'
     try:
-        raw = invoke(run, state, payload, timeout)
-        stage = 'invalid_reply'
-        decode(raw, state, run)
-        stage = 'review'
-        result = review(run, state, create=True)
+        from contextlib import nullcontext
+        direct = state['engine'] == 'direct'
+        with baseline.exclusive(project_data(state['project'])) if direct else nullcontext():
+            if direct:
+                verify(run, state)
+            raw = invoke(run, state, payload, timeout)
+            stage = 'invalid_reply'
+            decode(raw, state, run)
+            stage = 'review'
+            result = review(run, state, create=True)
         event(state, 'completed')
     except Exception as exc:
         if isinstance(exc, progress.MonitorError):
@@ -668,9 +732,9 @@ if __name__ == '__main__':
     parser.add_argument('action', choices=('status','plan','prepare','run','check','recover','revise','finish','fallback','summary'))
     for flag in ('project', 'task', 'rundir', 'feedback', 'approvedhash','batch','id'):
         parser.add_argument('--' + flag)
-    parser.add_argument('--engine', choices=('candidate','worktree'), default='candidate')
+    parser.add_argument('--engine', choices=('candidate','worktree','direct'))
     parser.add_argument('--kind', choices=KINDS, default='implementation')
-    parser.add_argument('--mode', choices=('economy','smart','solo'))
+    parser.add_argument('--mode', choices=('direct','economy','smart','solo'))
     parser.add_argument('--reason', choices=REASONS)
     parser.add_argument('--outcome', choices=('accepted','partial','rejected'))
     parser.add_argument('--tests', type=int, default=0)
@@ -683,5 +747,6 @@ if __name__ == '__main__':
         print(encode(execute(args)).decode())
     except (ValueError, TypeError, AttributeError, KeyError, OSError, RecursionError, subprocess.SubprocessError) as error:
         detail = str(error) if type(error) == ValueError or isinstance(error, OSError) else type(error).__name__
-        print(json.dumps(dict(status='stopped', detail=detail, projectWritten=False)), file=sys.stderr)
+        print(json.dumps(dict(status='stopped', detail=detail, projectWritten=None,
+              guidance='For direct tasks inspect project changes before continuing. Do not resend.')), file=sys.stderr)
         sys.exit(1)
